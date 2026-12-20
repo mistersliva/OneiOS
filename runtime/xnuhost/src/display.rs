@@ -7108,16 +7108,19 @@ mod scanout_kms_tests {
         // SAFETY: creates a cloexec eventfd for testing poll readiness.
         let raw = unsafe { libc::eventfd(1, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
         assert!(raw >= 0);
+        // SAFETY: eventfd returned a new, valid descriptor with no other owner.
         let fd = unsafe { OwnedFd::from_raw_fd(raw) };
         assert!(super::wait_sync_fence(fd.as_raw_fd(), std::time::Duration::from_millis(50)).is_ok());
         // Descriptor must remain valid (caller retains ownership).
         let mut v = 0u64;
+        // SAFETY: fd is live and v supplies eight writable bytes for the eventfd counter.
         assert_eq!(unsafe { libc::read(fd.as_raw_fd(), (&mut v as *mut u64).cast(), 8) }, 8);
         assert_eq!(v, 1);
 
         // Unsignaled eventfd times out cleanly with TimedOut without closing the descriptor.
         let err = super::wait_sync_fence(fd.as_raw_fd(), std::time::Duration::from_millis(5)).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        // SAFETY: F_GETFD takes no third argument and fd remains owned by this test.
         assert!(unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) } >= 0);
     }
 }

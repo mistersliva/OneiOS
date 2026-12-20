@@ -576,7 +576,7 @@ pub fn main(config: &Config) -> i32 {
     let bridge = Bridge::new_with_control(cpus.len(), paths, control.as_ref().map(ControlLink::reporter));
     bridge.start_devices();
     let usb_mux = super::usb_mux::start(config);
-    let code = run_children(config, &policy, &signals, panel, turn, ppi, &bridge, sapd.is_some());
+    let code = run_children(config, &policy, &signals, (panel, turn), ppi, &bridge, sapd.is_some());
     drop(usb_mux);
     bridge.stop();
     if let Some(link) = control.as_mut() {
@@ -661,8 +661,7 @@ fn run_children(
     config: &Config,
     policy: &Policy,
     signals: &std::os::fd::OwnedFd,
-    panel: Panel,
-    turn: u32,
+    (panel, turn): (Panel, u32),
     ppi: u32,
     bridge: &Arc<Bridge>,
     sapd: bool,

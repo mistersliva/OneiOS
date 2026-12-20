@@ -595,10 +595,10 @@ impl BatterySafeguard {
         for t in self.ops.threads() {
             let target = BATTERY_SAFEGUARD_UCLAMP_MAX.min(t.util_max);
             let target_min = t.util_min.min(target);
-            if t.util_max > target || t.util_min > target {
-                if self.ops.set_uclamp_bounds(t.tid, target_min, target).is_ok() {
-                    clamped += 1;
-                }
+            if (t.util_max > target || t.util_min > target)
+                && self.ops.set_uclamp_bounds(t.tid, target_min, target).is_ok()
+            {
+                clamped += 1;
             }
         }
         clamped

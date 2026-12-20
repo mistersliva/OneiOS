@@ -367,6 +367,7 @@ fn is_stylus_device(keys: &[u8]) -> bool {
 /// Hardware double-tap wake (`KEY_WAKEUP`) source:
 /// - Samsung's native `"sec_touchscreen"`;
 /// - any non-Samsung direct touchscreen (when `touch == true`) advertising `KEY_WAKEUP`.
+///
 /// Never accepts stylus devices (`BTN_TOOL_PEN` / `BTN_STYLUS`), side-key devices (`KEY_POWER` /
 /// `KEY_VOLUMEUP` / `KEY_VOLUMEDOWN`), or virtual wearable/power-key devices.
 pub fn native_wake_source(policy: bool, touch: bool, name: &str, keys: &[u8]) -> bool {
