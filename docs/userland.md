@@ -844,6 +844,17 @@ Screen layouts. Later updates leave the user's placement alone. During a firmwar
 upgrade the same work runs against the migrated copy of Data. The original
 installation stays available for rollback. Host-tested only.
 
+When a first boot creates the Home Screen layout after guest preparation,
+`oneios-tool phone ikernel companion --allow-treble` reports the saved location
+and checks for the system bundle and a matching `OneiOS.app` bundle container.
+With iOS stopped, `--pin out/ikernel/guest` can add the verified system companion
+to a new last page. See [the reversible procedure](building.md#native-companion-icon).
+This leaves the app's signature, entitlements, installation type and registration
+unchanged. A visible icon or a container alone cannot establish a user install.
+The guest build uses system entitlements including `platform-application` and
+`com.apple.private.security.no-container`. A user install requires an appropriate
+user build and provisioning.
+
 | Helper | Job |
 |---|---|
 | `oneios-init` | Our service manager outside launchd. Reads `services.d/NAME.conf` (`arg=`, `env=`, `uid=`, `keepalive=`, `throttle=`, `bootstrap=`), starts what `enabled/` names, restarts with a throttle, logs to `log/`, writes `state/status`. Ignores a service file that others can write |

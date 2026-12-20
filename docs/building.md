@@ -1603,6 +1603,35 @@ Only requested entries are printed. Page, Dock and folder positions are one-base
 are unsuitable as grid coordinates. A missing placement does not establish
 whether an app is installed. The command makes no layout changes.
 
+### Native companion icon
+
+With `ANDROID_SERIAL` set to the intended device, check the companion on the flashed GSI.
+The first command is read-only and works during a session. The remaining commands are for
+a missing placement when a verified system companion exists and iOS has saved Home pages.
+
+```sh
+oneios-tool phone ikernel companion --allow-treble
+oneios-tool phone gsi service stop
+oneios-tool phone ikernel companion --allow-treble --pin out/ikernel/guest
+oneios-tool phone gsi service start
+oneios-tool phone ikernel companion --allow-treble
+```
+
+Before writing, the tool validates the local guest kit and compares the executable,
+Info.plist and both icons to the installed system app by SHA-256. It checks
+`IconState.plist` and `DesiredIconState.plist` when present, retains existing Dock,
+folder and page placements and appends a page only to layouts missing the icon.
+The report covers `/Applications/OneiOS.app` and `OneiOS.app` under the guest's
+`/private/var/containers/Bundle/Application/<UUID>/` with matching container metadata.
+It cannot confirm LaunchServices registration or change an app into a user installation.
+
+Keep the printed `backup=companion-home.XXXXXXXX` value. To undo the pin, stop iOS
+and run `oneios-tool phone ikernel companion --allow-treble --restore companion-home.XXXXXXXX`
+with that exact name. The backups remain private on the phone under
+`/data/local/tmp/oneios/`. Restore refuses to overwrite a layout that has changed since
+the pin. Start the GSI service again after checking the result. The host simulation used
+the built guest kit and a synthetic Home Screen layout.
+
 ### Native display and service diagnostics
 
 `oneios-tool phone ikernel status` distinguishes the standalone root from the takeover root,

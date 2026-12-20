@@ -6,7 +6,7 @@ use std::io::Read;
 
 const MAX: u64 = 4 << 20;
 
-fn positions(bytes: &[u8], bundles: &[String]) -> Result<Vec<Vec<String>>> {
+pub(super) fn positions(bytes: &[u8], bundles: &[String]) -> Result<Vec<Vec<String>>> {
     let state = unmarshal(bytes).ok().context("invalid SpringBoard layout")?;
     let state = state.as_dictionary().context("unexpected SpringBoard layout")?;
     let pages = state.get("iconLists").and_then(|v| v.as_array()).context("no saved Home Screen pages")?;
@@ -58,9 +58,30 @@ pub(super) fn run(adb: &Adb, bundles: &[String]) -> Result<()> {
         "expected 1 to 32 bundle IDs"
     );
     let path = format!("{STAGE}/ikernel-root/private/var/mobile/Library/SpringBoard/IconState.plist");
+    let buf = read_optional(adb, &path)?.context("no readable native Home Screen layout")?;
+    for (id, found) in bundles.iter().zip(positions(&buf, bundles)?) {
+        if found.is_empty() {
+            println!("{id} no saved placement");
+        }
+        for slot in found {
+            println!("{id} {slot}");
+        }
+    }
+    Ok(())
+}
+
+/// Only fixed or validated stage paths. Keep private layouts in memory.
+pub(super) fn read_optional(adb: &Adb, path: &str) -> Result<Option<Vec<u8>>> {
+    ensure!(
+        path.starts_with(&format!("{STAGE}/"))
+            && path.split('/').skip(1).all(|part| !matches!(part, "" | "." | "..")
+                && part.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))),
+        "invalid stage path"
+    );
     let command = format!(
         r#"set -e
 f={path}
+if [ ! -e "$f" ] && [ ! -L "$f" ]; then echo @missing; exit 0; fi
 [ -f "$f" ] && [ ! -L "$f" ] && [ "$(realpath "$f")" = "$f" ] || exit 1
 exec 3<"$f"
 [ "$(readlink /proc/$$/fd/3)" = "$f" ] || exit 1
@@ -71,16 +92,8 @@ head -c {} <&3"#,
     let mut buf = Vec::new();
     let n = child.stdout.take().context("missing adb output")?.take(MAX + 1).read_to_end(&mut buf);
     let status = child.wait()?;
-    ensure!(status.success() && (1..=MAX).contains(&(n? as u64)), "no readable native Home Screen layout");
-    for (id, found) in bundles.iter().zip(positions(&buf, bundles)?) {
-        if found.is_empty() {
-            println!("{id} no saved placement");
-        }
-        for slot in found {
-            println!("{id} {slot}");
-        }
-    }
-    Ok(())
+    ensure!(status.success() && (1..=MAX).contains(&(n? as u64)), "unreadable or oversized native plist");
+    Ok((buf != b"@missing\n").then_some(buf))
 }
 
 #[cfg(test)]

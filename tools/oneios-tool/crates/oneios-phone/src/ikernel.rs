@@ -23,6 +23,7 @@
 //! - `island`: saved Island preferences and installed SHA-256. `update --ultra-island` replaces an existing dylib.
 //! - `bench --hz 120 --step 36`: drag on the live runtime's touch axes. Use `--allow-treble` on a GSI.
 //! - `repair-setup-seed`: restore the install seed only for a stopped, migrated sentinel-only guest.
+//! - `companion`: locate the native app, optionally pin its icon or restore a saved layout while stopped.
 //! - `log`: the boot's (or a run's, or the root preparation's) log, through `phone log`'s reader.
 //!
 //! The rules (`adb.rs`'s and these): the phone is named (`--serial` or ANDROID_SERIAL; never the only one attached)
@@ -43,6 +44,7 @@ use std::path::{Path, PathBuf};
 mod backup;
 mod bench_input;
 mod clockcheck;
+mod companion;
 mod home;
 mod mercury_cache;
 mod netbench;
@@ -144,6 +146,18 @@ pub enum Command {
     Home {
         #[arg(required = true, value_name = "BUNDLE_ID")]
         bundles: Vec<String>,
+    },
+    /// Locate OneiOS.app and its saved Home icon. No install or registration changes.
+    Companion {
+        /// While stopped, verify the installed system app against a built guest kit and pin its icon
+        #[arg(long, value_name = "GUEST_DIR", conflicts_with = "restore")]
+        pin: Option<PathBuf>,
+        /// While stopped, undo a pin if the affected layouts have not since changed
+        #[arg(long, value_name = "BACKUP")]
+        restore: Option<String>,
+        /// Allow a named Treble phone outside the default model list
+        #[arg(long)]
+        allow_treble: bool,
     },
     /// Save and verify the installed V54 runtime and guest update files before changing a stopped root
     Backup {
@@ -2396,6 +2410,7 @@ pub fn main(serial: Option<&str>, command: Command) -> Result<i32> {
             | Command::PrepareV54 { allow_treble: true, .. }
             | Command::Bench { allow_treble: true, .. }
             | Command::RepairSetupSeed { allow_treble: true }
+            | Command::Companion { allow_treble: true, .. }
     );
     let adb = connect_with_treble(serial, allow_treble)?;
     match command {
@@ -2442,6 +2457,7 @@ pub fn main(serial: Option<&str>, command: Command) -> Result<i32> {
             Ok(0)
         }
         Command::Home { bundles } => home::run(&adb, &bundles).map(|_| 0),
+        Command::Companion { pin, restore, .. } => companion::run(&adb, pin.as_deref(), restore.as_deref()).map(|_| 0),
         Command::PrepareRoot { ipsw, rust, min_free_gb, force } => {
             prepare_root(&adb, ipsw.as_deref(), rust, min_free_gb, force).map(|_| 0)
         }

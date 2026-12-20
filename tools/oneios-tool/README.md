@@ -2807,6 +2807,13 @@ oneios-tool phone ikernel sync-v54 \
   --oneios-app "$G/Applications/OneiOS.app"
 ```
 
+`phone ikernel companion [--allow-treble]` locates the system companion, matching
+`OneiOS.app` bundle containers and saved Home Screen positions. With iOS stopped,
+`--pin out/ikernel/guest` checks the installed system bundle against the built guest kit
+and adds missing placements on a new last page. `--restore companion-home.XXXXXXXX`
+uses the printed private backup name and refuses later layout changes. Neither option
+installs apps or changes registration. See [Native companion icon](../../docs/building.md#native-companion-icon).
+
 `backup` requires a new directory and an installed `runtime/bin/ikernel`. It hashes a fixed subset
 of up to 22 runtime and guest files including `libreims_vgpu.so`, `ikernel-gpuhost`, `oneios-camera`, `camctl`, the audio driver and plist, checks the host copies and confirms the manifest
 is unchanged before writing `SHA256SUMS`. Review the manifest for coverage. Preserve any other
