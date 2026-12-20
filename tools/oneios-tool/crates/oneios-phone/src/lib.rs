@@ -357,7 +357,8 @@ pub enum Command {
         #[arg(long)]
         ioslog: bool,
     },
-    /// Pull one boot of iOS logs. For a live iKernel takeover use --native. By default the runtime reads the store on
+    /// Pull one boot of iOS logs. Standalone iKernel GSIs select native logs automatically for the latest
+    /// boot, including after exit. For a live iKernel takeover use --native. On hosted XNU the runtime reads the store on
     /// the phone (`ioslog show`), only the gzipped text crosses adb, then `ioslog health`, `ioslog keyboard` and
     /// `ioslog haptics` here (OUT_DIR/ioslog.txt, ioslog-health.txt, ioslog-keyboard.txt, ioslog-haptics.txt). Works beside an
     /// open session (its newest checkpoint, falling back to the live os_log stream if needed; or pass `--live` directly)

@@ -1510,6 +1510,12 @@ writes private `ioslog.txt`, `ioslog-health.txt`, `ioslog-keyboard.txt` and `ios
 `--keep` retains the completed raw transfer in `native/db/` for the second command even if
 decoding fails. Without it the CLI deletes the raw transfer. Keep reports and traces private.
 
+On a flashed standalone iKernel GSI, run `$T phone pull-log out/private/gsi-boot --keep`
+with a fresh directory. For the latest boot this selects native traces automatically, including
+after the Treble service exits. The stopped check matches the PID in `logs/xnuhost.log`
+and the exit in `logs/treble-init.log`. A boot that ended before logd flushed may have
+no current traces. Save the runtime log with `$T phone log --save out/private/gsi-host.log`.
+
 Use `$T phone gsi service status` on the booted GSI to read the init state, slot,
 uptime and boot reasons.
 `$T phone gsi service stop` and `$T phone gsi service start` request that Android init
@@ -1534,6 +1540,12 @@ boot reasons and the immediate service state. Check `gsi service status` to conf
 the asynchronous stop. This does not prevent a later init trigger or the next boot
 from starting the service. The optional `--pstore` saves up to 4 MiB of the previous
 console to a new mode-0600 file if available. Keep the file private.
+
+When `phone log` shows `GSI held after TZ-xpu-uio reset`, use
+`$T phone -s SERIAL pull-log out/previous-guest --native --stopped` before starting the service.
+The guard has a new PID but no guest. The reader checks the previous iKernel log and the two
+adjacent launch records in `treble-init.log`, then selects trace files modified between the
+interrupted launch and the guard. Logs buffered at reset can be lost.
 
 Run `$T phone gsi stacks HOST_PID` for launchd or a direct iKernel child. It shows thread waits
 where available and requests a guest stack dump through the process's SIGPWR handler. Look for

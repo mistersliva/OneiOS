@@ -9,6 +9,7 @@
 //! passes the reader's checks (it says so); what iOS logged in the last seconds may not be in it yet.
 //!
 //! `--native` streams only current iKernel takeover files to a private host archive for local decoding.
+//! Standalone iKernel GSIs select that reader automatically for the latest boot.
 
 mod native;
 pub use native::pull as pull_native;
@@ -140,6 +141,11 @@ fn pull_live_stream(adb: &Adb, text: &Path, tmp_gz: &str, keep: bool) -> Result<
 pub fn pull_log(adb: &Adb, out_dir: &str, boot: &str, keep: bool, live: bool) -> Result<()> {
     adb.need_root()?;
     plain(boot, "--boot")?;
+    if !live && boot == "last" {
+        if let Some(stopped) = native::gsi_stopped(adb)? {
+            return native::pull_rooted(adb, Path::new(out_dir), keep, None, stopped);
+        }
+    }
     let open = adb.session_open().unwrap_or(false);
     let tool = format!("{STAGE}/runtime/bin/oneios-tool");
     let store = format!("{STAGE}/data/data.img");

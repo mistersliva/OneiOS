@@ -11,6 +11,28 @@ use std::process::{Command, Stdio};
 const MAX_BYTES: u64 = 512 << 20;
 const MAX_FILES: usize = 8192;
 
+// A flashed GSI can share /data with another engine. Check the actual session
+// header before choosing the native reader when a hosted store also exists.
+const GSI_STATE: &str = r#"
+if [ "$(getprop ro.oneios.treble.standalone)" = 1 ] && [ "$(getprop ro.oneios.treble.engine)" = ikernel ]; then
+    if [ ! -f "$S/data/data.img" ] || {
+        [ ! -L "$S/logs" ] && [ ! -L "$S/logs/xnuhost.log" ] && [ -f "$S/logs/xnuhost.log" ] &&
+        head -n 16 "$S/logs/xnuhost.log" | grep -qE "xnuhost (I ikernel: cpus=|E ikernel: GSI held after TZ-xpu-uio reset)"
+    }; then
+        getprop init.svc.oneios_treble
+    fi
+fi
+"#;
+
+pub(super) fn gsi_stopped(adb: &Adb) -> Result<Option<bool>> {
+    let state = adb.root_ok(&format!("S={STAGE}\n{GSI_STATE}"), "checking the standalone GSI")?;
+    Ok(match state.trim() {
+        "running" => Some(false),
+        "stopped" => Some(true),
+        _ => None,
+    })
+}
+
 // Fixed-depth globs only. The shell's -nt is the file-by-file equivalent of find -newer.
 // Only traces contain log entries. Time mappings and UUID string tables can predate the session.
 // adb exec-out does not reliably convey the remote exit status, so require a final success marker.
@@ -27,8 +49,40 @@ session() {{
     p=$(cat "$marker") || return 1
     case "$p" in ""|*[!0-9]*) return 1 ;; esac
     if [ "{stopped}" = true ]; then
+        [ ! -d "/proc/$p" ] || return 1
+        if [ "$(getprop ro.oneios.treble.standalone)" = 1 ]; then
+            # Treble init rotates xnuhost.log before launch and writes its own exit record.
+            log=$S/logs/xnuhost.log
+            init=$S/logs/treble-init.log
+            [ "$(getprop init.svc.oneios_treble)" = stopped ] && [ ! -L "$S/logs" ] || return 1
+            for f in "$log" "$init"; do
+                [ ! -L "$f" ] && [ -f "$f" ] && [ ! "$marker" -nt "$f" ] || return 1
+            done
+            head -n 1 "$log" | grep -qE "xnuhost I xnuhost: session ABI 1, mode takeover, pid $p$" || return 1
+            tail -n 1 "$init" | grep -qF "oneios-treble: xnuhost exited (engine=ikernel, rc=" || return 1
+            # The guard and the PID write can share the same filesystem tick.
+            [ "$init" -nt "$marker" ] || return 1
+            if head -n 16 "$log" | grep -qF "xnuhost E ikernel: GSI held after TZ-xpu-uio reset"; then
+                # Init rotated the crashed log and replaced its PID file before the guard ran.
+                # Bound traces to the two adjacent init launches, both native, with no clean exit between.
+                prev=$S/logs/xnuhost.prev.log
+                [ ! -L "$prev" ] && [ -f "$prev" ] && [ "$marker" -nt "$prev" ] || return 1
+                head -n 16 "$prev" | grep -qF "xnuhost I ikernel: cpus=" || return 1
+                starts=$(grep -E "oneios-treble: (launching xnuhost|xnuhost exited)" "$init" | tail -n 3 | head -n 2)
+                [ "$(echo "$starts" | grep -cF "launching xnuhost (engine=ikernel,")" = 2 ] || return 1
+                since=$(date -d "$(echo "$starts" | head -n 1 | cut -c2-20)" +%s) || return 1
+                end=$(stat -c %Y "$marker") || return 1
+                [ "$(stat -c %Y "$prev")" -ge "$since" ] && [ "$end" -gt "$since" ] || return 1
+                echo "$p:$since:$end"
+                return
+            fi
+            [ "$log" -nt "$marker" ] || return 1
+            head -n 16 "$log" | grep -qF "xnuhost I ikernel: cpus=" || return 1
+            echo "$p"
+            return
+        fi
         log=$S/session/xnuhost.log
-        [ ! -d "/proc/$p" ] && [ ! -L "$log" ] && [ -f "$log" ] && [ "$log" -nt "$marker" ] || return 1
+        [ ! -L "$log" ] && [ -f "$log" ] && [ "$log" -nt "$marker" ] || return 1
         grep -qF "xnuhost I ikernel: cpus=" "$log" || return 1
         tail -n 16 "$log" | grep -qF "xnuhost $p ended:" || return 1
         echo "$p"
@@ -48,7 +102,14 @@ set --
 for dir in diagnostics/Persist diagnostics/Special; do
     [ ! -L "$dir" ] || exit 1
     for f in "$dir"/{seq}.tracev3; do
-        [ ! -L "$f" ] && [ -f "$f" ] && [ "$f" -nt "$marker" ] && set -- "$@" "$f"
+        [ ! -L "$f" ] && [ -f "$f" ] || continue
+        case "$pid" in
+            *:*) span=${{pid#*:}}
+                 modified=$(stat -c %Y "$f") || exit 1
+                 [ "$modified" -gt "${{span%:*}}" ] && [ "$modified" -lt "${{span#*:}}" ] || continue ;;
+            *) [ "$f" -nt "$marker" ] || continue ;;
+        esac
+        set -- "$@" "$f"
     done
 done
 [ "$#" -gt 0 ] || {{ echo EMPTY; exit 1; }}
@@ -194,6 +255,10 @@ pub fn pull(serial: Option<&str>, out: &Path, keep: bool, cache: Option<&Path>, 
     // adb diagnostics can include wireless serials (addresses) or arbitrary device output.
     let adb = Adb::connect(serial).map_err(|_| anyhow::anyhow!("select one ready adb device with --serial"))?;
     adb.need_root().map_err(|_| anyhow::anyhow!("native log pull requires root"))?;
+    pull_rooted(&adb, out, keep, cache, stopped)
+}
+
+pub(super) fn pull_rooted(adb: &Adb, out: &Path, keep: bool, cache: Option<&Path>, stopped: bool) -> Result<()> {
     if let Some(path) = cache {
         ensure!(path.is_file(), "--dyld-cache requires a readable local main cache");
     }
@@ -208,7 +273,7 @@ pub fn pull(serial: Option<&str>, out: &Path, keep: bool, cache: Option<&Path>, 
     let dir = out.join("native");
     DirBuilder::new().mode(0o700).create(&dir).context("use a fresh output directory for each native pull")?;
     let mut archive = Archive { dir: dir.clone(), keep: false };
-    let (traces, bytes) = transfer(&adb, &dir, stopped)?;
+    let (traces, bytes) = transfer(adb, &dir, stopped)?;
     archive.keep = keep;
     println!("pull-log: {traces} native traces, {bytes} bytes including metadata");
     // Keep decoder warnings, example lines and process names off the console. Run the same
@@ -257,6 +322,73 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("oneios-native-{tag}-{}", std::process::id()));
         DirBuilder::new().mode(0o700).create(&dir).unwrap();
         Archive { dir, keep: false }
+    }
+
+    #[test]
+    fn flashed_gsi_pulls_only_the_matching_stopped_session() {
+        let fake = scratch("gsi");
+        let root = &fake.dir;
+        let marker = root.join("session/xnuhost.pid");
+        let log = root.join("logs/xnuhost.log");
+        let init = root.join("logs/treble-init.log");
+        let trace = root.join("ikernel-root/private/var/db").join(TRACE);
+        for p in [&marker, &log, &trace] {
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+        }
+        fs::write(&marker, "42\n").unwrap();
+        let past = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1000);
+        File::options().write(true).open(&marker).unwrap().set_modified(past).unwrap();
+        fs::write(&trace, "trace").unwrap();
+        let run = |script: &str, service: &str| {
+            let s = script
+                .replace(STAGE, "\"$FAKE\"")
+                .replace("/proc/", "$FAKE/proc/")
+                .replace("toybox tar", "tar --format=ustar")
+                .replace("getprop ro.oneios.treble.standalone", "echo 1")
+                .replace("getprop ro.oneios.treble.engine", "echo ikernel")
+                .replace("getprop init.svc.oneios_treble", "echo $SERVICE");
+            Command::new("sh").env("FAKE", root).env("SERVICE", service).args(["-c", &s]).output().unwrap().stdout
+        };
+        let detection = format!("S={STAGE}\n{GSI_STATE}");
+        assert_eq!(run(&detection, "running"), b"running\n");
+        fs::create_dir(root.join("data")).unwrap();
+        fs::write(root.join("data/data.img"), "").unwrap();
+        assert!(run(&detection, "stopped").is_empty());
+        let s = script(true);
+        let session = "xnuhost I xnuhost: session ABI 1, mode takeover, pid 42\nxnuhost I ikernel: cpus=8\n";
+        fs::write(&log, session).unwrap();
+        assert_eq!(run(&detection, "stopped"), b"stopped\n");
+        assert_eq!(run(&s, "stopped"), b"CLOSED\n");
+        fs::write(&init, "oneios-treble: xnuhost exited (engine=ikernel, rc=4); adbd remains active for diagnostics\n")
+            .unwrap();
+        assert_eq!(run(&s, "running"), b"CLOSED\n");
+        assert_eq!(receive(run(&s, "stopped").as_slice(), &scratch("gsi-out").dir).unwrap(), (1, 5));
+        fs::write(&log, session.replace("pid 42", "pid 420")).unwrap();
+        assert_eq!(run(&s, "stopped"), b"CLOSED\n");
+        let prev = root.join("logs/xnuhost.prev.log");
+        fs::write(&prev, session).unwrap();
+        fs::write(&log, session.replace("I ikernel: cpus=8", "E ikernel: GSI held after TZ-xpu-uio reset")).unwrap();
+        let launch = "[2026-12-21 00:36:04] oneios-treble: launching xnuhost (engine=ikernel, display=drm)\n";
+        let exit = "oneios-treble: xnuhost exited (engine=ikernel, rc=2)\n";
+        fs::write(&init, format!("{launch}{launch}{exit}")).unwrap();
+        let at = |p: &Path, t| {
+            File::options()
+                .write(true)
+                .open(p)
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(t))
+                .unwrap();
+        };
+        at(&prev, 1_797_880_010);
+        at(&trace, 1_797_880_009);
+        at(&marker, 1_797_880_020);
+        at(&init, 1_797_880_021);
+        at(&log, 1_797_880_020);
+        assert_eq!(receive(run(&s, "stopped").as_slice(), &scratch("held").dir).unwrap(), (1, 5));
+        at(&trace, 1_797_880_025);
+        assert_eq!(run(&s, "stopped"), b"EMPTY\n");
+        fs::write(&init, format!("{launch}{exit}{launch}{exit}")).unwrap();
+        assert_eq!(run(&s, "stopped"), b"CLOSED\n");
     }
 
     #[test]

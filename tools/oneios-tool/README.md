@@ -1242,6 +1242,13 @@ After a crash or return to One UI, use `phone pull-log DIR --native --stopped`
 before the next switch. The recorded PID must have exited and the matching native
 session log must still contain its exit record. The same cache and archive options apply.
 
+On a flashed standalone iKernel GSI, `oneios-tool phone pull-log out/private/gsi-boot --keep`
+selects native traces automatically for the latest boot. Use a new directory each time.
+When `oneios_treble` is stopped the reader checks the PID in `logs/xnuhost.log` and the
+exit in `logs/treble-init.log`. Explicit `--native` still requests a live session unless
+paired with `--stopped`. A missing trace after an early failure does not trigger a fallback
+to an old hosted store.
+
 `--dyld-cache MAIN` is optional for `phone pull-log --native` and `ioslog show`. It fills a missing
 `uuidtext/dsc` table in memory for the corresponding UUID. Existing tables win. Without a matching
 cache some formats can remain unresolved. Short catalog persona names such as `mobile` are expanded
