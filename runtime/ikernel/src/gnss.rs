@@ -375,11 +375,22 @@ pub fn is_gpsd(gpath: &CStr) -> bool {
     b == b"/usr/libexec/gpsd" || b.rsplit(|&c| c == b'/').next() == Some(b"gpsd")
 }
 
-/// Returns [`kIkernelGpsdPath`] when `gpath` is `/usr/libexec/gpsd`, `gnss.sock` is active, and
-/// `<root>/usr/libexec/ikernel-gpsd` is installed, allowing stock `/usr/libexec/gpsd` to stay
-/// untouched on disk while `launchd`'s `com.apple.gpsd` job runs our real Android GNSS bridge.
+fn has_configured_socket() -> bool {
+    let _hold = Hold::new(&G_SOCKET_LOCK);
+    // SAFETY: guarded by G_SOCKET_LOCK. An empty path keeps automatic discovery.
+    unsafe { (*G_SOCKET_PATH.get())[0] != 0 }
+}
+
+/// The installed CoreGPS bridge opens /dev/gnss lazily and reports UNAVAILABLE on a failed START.
+/// Keep it selected for launchd's stock job even if the configured host HAL is offline. Falling
+/// back to Apple SPI hardware in that case causes a gpsd assertion and respawn loop on the Mi A3.
+/// Device-node availability still requires a live socket path.
 pub fn gpsd_exec_override(gpath: &CStr) -> Option<&'static CStr> {
-    if !is_gpsd(gpath) || !is_available() {
+    if !is_gpsd(gpath) {
+        return None;
+    }
+    let configured_job = gpath == kGpsdPath && has_configured_socket();
+    if !configured_job && !is_available() {
         return None;
     }
     let mut host = [0u8; path::kMax];

@@ -1510,6 +1510,22 @@ The system Camera app still receives a processed still from the ISP and
 controls the encoded photo. This does not publish an Apple ProRAW format,
 implement an Apple sensor driver or enable Apple Neural Engine processing.
 
+### Native GPS daemon selection
+
+On the Mi A3 GSI with iOS 27.3 (`24C69`), the Android GNSS HAL lookup failed.
+The stock `gpsd` tried to find Apple SPI hardware and asserted twice in
+`GnssHalCommSpi.cpp` about eleven seconds apart. When xnuhost supplies a nonempty
+`--gnss-socket` path, iKernel now runs the installed executable
+`/usr/libexec/ikernel-gpsd` for launchd's `/usr/libexec/gpsd` request even if
+the socket is absent. The stock file and launchd job stay intact. Without a
+configured path, automatic discovery still requires an existing socket.
+
+The [guest bridge](../userland/ikernel-gpsd/ikernel-gpsd.m) waits for a CoreGPS
+`START` request before opening [the GNSS device](hardware.md#native-gnss-availability).
+Host tests passed with `runtime/ikernel/test-host.sh --bin ikernel -- gnss`.
+On a phone, check for `ikernel-gpsd: listening on Mach service com.apple.gpsd`
+and no repeated SPI assertion. A listening daemon alone does not confirm a location fix.
+
 ### Native cellular call services
 
 On iPhone18,2 24B156, WirelessRadioManagerd retried roughly every 15 seconds

@@ -6157,6 +6157,14 @@ The native 24B156 display bridge reports the swap ID and Mach handoff time throu
 type 3 frame-info notifications. See [the native runtime notes](native-runtime.md#lock-screen-frame-info-on-24b156)
 for the selector contract and lock-screen validation steps. Host-tested only.
 
+### Native GNSS availability
+
+The [iKernel GPS daemon](userland.md#native-gps-daemon-selection) can serve CoreGPS
+requests before the Android GNSS HAL is available. Device discovery still checks
+for `gnss.sock`. When opening `/dev/gnss` fails, the daemon returns
+`COREGPS_RESULT_UNAVAILABLE` and waits for another request. A later `START`
+can use the socket if it becomes available. No location data is synthesized.
+
 ### Identifying the mobile data slot
 
 The cellular parser requires a unique connected data slot. Without a

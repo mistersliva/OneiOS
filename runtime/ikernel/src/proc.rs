@@ -4371,7 +4371,6 @@ pub(crate) mod tests {
         fs::create_dir_all(&libexec).unwrap();
         path::set_root(&CString::new(root.as_os_str().as_encoded_bytes()).unwrap());
         let sock = base.join("gnss.sock");
-        crate::gnss::set_socket(&CString::new(sock.as_os_str().as_encoded_bytes()).unwrap());
 
         let stock = libexec.join("gpsd");
         let bridge = libexec.join("ikernel-gpsd");
@@ -4381,7 +4380,17 @@ pub(crate) mod tests {
         }
         let checked_exec_path = |path: &CStr| exec_target(path, None).map(|t| t.path);
         assert_eq!(checked_exec_path(kGpsdPath), Ok(kGpsdPath.to_owned()));
+        crate::gnss::set_socket(&CString::new(sock.as_os_str().as_encoded_bytes()).unwrap());
+        assert!(!crate::gnss::is_available());
+        assert_eq!(checked_exec_path(kGpsdPath), Ok(kIkernelGpsdPath.to_owned()));
+        assert_eq!(crate::gnss::gpsd_exec_override(c"/other/gpsd"), None);
+        fs::set_permissions(&bridge, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(checked_exec_path(kGpsdPath), Ok(kGpsdPath.to_owned()));
+        fs::set_permissions(&bridge, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::gnss::set_socket(c"");
+        assert_eq!(checked_exec_path(kGpsdPath), Ok(kGpsdPath.to_owned()));
         let _listener = UnixListener::bind(&sock).unwrap();
+        assert!(crate::gnss::is_available());
         assert_eq!(checked_exec_path(kGpsdPath), Ok(kIkernelGpsdPath.to_owned()));
         fs::remove_file(stock).unwrap();
         assert_eq!(checked_exec_path(kGpsdPath), Ok(kIkernelGpsdPath.to_owned()));
