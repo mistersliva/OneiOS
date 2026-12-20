@@ -17,6 +17,7 @@ resources, zero Gunyah virtualization) over unmodified `/vendor` Treble HALs, re
 - `oneios-tool build gsi image --base <BASE_GSI.img> --out <OUT.img> [--raw] [--size-mib N] [--stage-runtime DIR]` —
   builds a flashable sparse (or raw) ext4 GSI from any base sparse/raw ext4 or EROFS GSI on Linux without root
   (refusing any Apple files via `oneios-package` checks), emitting `.sha256` and `.json` metadata.
+  Install `fakeroot` and `e2fsdroid` for root ownership and Android file context labeling.
 - `oneios-tool build gsi assets --out <DIR>` — renders `oneios-treble.rc` and `oneios-treble-init` for inspection.
 - `oneios-tool phone gsi probe [--json]` — inspects ADB or Fastboot/Fastbootd devices (slots, dynamic `super`, FBE,
   GPU class, DRM, VINTF HALs, staged iKernel 27.3 root).

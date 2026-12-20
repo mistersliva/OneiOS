@@ -256,24 +256,66 @@ pub fn build_gsi_image(opts: &ImageBuildOptions) -> Result<ImageBuildReport> {
         f.set_len(size_mib * 1024 * 1024)?;
     }
 
-    run_tool(
-        "mke2fs",
-        &[
-            "-t",
-            "ext4",
-            "-b",
-            "4096",
-            "-L",
-            "system",
-            "-O",
-            "^metadata_csum",
-            "-d",
-            rootfs.to_str().unwrap_or(""),
-            "-F",
-            raw_out.to_str().unwrap_or(""),
-        ],
-        "install e2fsprogs (mke2fs)",
-    )?;
+    let mke2fs_args = [
+        "-t",
+        "ext4",
+        "-b",
+        "4096",
+        "-L",
+        "system",
+        "-O",
+        "^metadata_csum",
+        "-d",
+        rootfs.to_str().unwrap_or(""),
+        "-F",
+        raw_out.to_str().unwrap_or(""),
+    ];
+    let has_fakeroot = Command::new("which").arg("fakeroot").output().is_ok_and(|o| o.status.success());
+    if has_fakeroot {
+        let mut args = vec!["mke2fs"];
+        args.extend_from_slice(&mke2fs_args);
+        run_tool("fakeroot", &args, "install fakeroot + e2fsprogs (mke2fs)")?;
+    } else {
+        run_tool("mke2fs", &mke2fs_args, "install e2fsprogs (mke2fs)")?;
+    }
+
+    // Apply Android fs_config ownership (root:root / root:shell) and SELinux security.selinux
+    // xattrs when e2fsdroid is installed on the host. Without root ownership Android init
+    // refuses to parse /system/etc/init/*.rc on boot.
+    let has_e2fsdroid = Command::new("which").arg("e2fsdroid").output().is_ok_and(|o| o.status.success());
+    if has_e2fsdroid {
+        let sys_dir = locate_system_dir(&rootfs).ok();
+        let mut combined_fc = String::from("/.* u:object_r:system_file:s0\n");
+        let mut has_fc = false;
+        if let Some(sys) = &sys_dir {
+            for rel in [
+                "etc/selinux/plat_file_contexts",
+                "system_ext/etc/selinux/system_ext_file_contexts",
+                "product/etc/selinux/product_file_contexts",
+            ] {
+                let p = sys.join(rel);
+                if let Ok(text) = fs::read_to_string(&p) {
+                    combined_fc.push_str(&text);
+                    if !combined_fc.ends_with('\n') {
+                        combined_fc.push('\n');
+                    }
+                    has_fc = true;
+                }
+            }
+        }
+        let mut e2_args: Vec<String> = vec!["-e".into(), "-T".into(), "0".into()];
+        if has_fc {
+            let fc_tmp = work_dir.join("combined_file_contexts");
+            fs::write(&fc_tmp, &combined_fc).with_context(|| format!("write {}", fc_tmp.display()))?;
+            e2_args.push("-S".into());
+            e2_args.push(fc_tmp.to_string_lossy().into_owned());
+        }
+        e2_args.push("-a".into());
+        e2_args.push("/".into());
+        e2_args.push(raw_out.to_string_lossy().into_owned());
+        let e2_refs: Vec<&str> = e2_args.iter().map(String::as_str).collect();
+        run_tool("e2fsdroid", &e2_refs, "install android-tools (e2fsdroid)")?;
+    }
 
     // Run e2fsck (rc 0, 1, 2 are non-fatal).
     let fsck = Command::new("e2fsck").args(["-fy", raw_out.to_str().unwrap_or("")]).output();
