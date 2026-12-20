@@ -1761,6 +1761,15 @@ For repeated ClockPoster ambient descriptor crashes on V54, stop iOS and run
 `oneios-tool phone ikernel repair-ambient-clock` before the next switch. Save the printed
 backup path. See [ambient clock recovery](userland.md#ambient-clock-recovery) for checks and rollback.
 
+If first-boot migration replaced the setup seed, stop iOS and use
+`oneios-tool phone -s SERIAL ikernel repair-setup-seed --allow-treble` on the flashed GSI.
+The command checks the prepared root and accepts only a 90-byte binary
+`com.apple.purplebuddy.plist` containing just `lastPrepareLaunchSentinel` with a date
+and integer 1. It keeps that marker, reapplies the installer's setup keys and preserves
+guest ownership and mode metadata. Other preferences, activation and lock settings
+stay unchanged. Save the printed on-device backup path. The command checks the old
+and replacement hashes and refuses to replace a changed or already repaired file.
+
 ### Staging and session settings
 
 **A release to a booted session, step by step:** [phone-staging-flow.md](phone-staging-flow.md) has the commands

@@ -32,6 +32,45 @@ fn is_malformed_managed_global_prefs(err: &Error) -> bool {
     matches!(err, Error::Msg(m) if m.starts_with(MALFORMED_MANAGED_GLOBAL_PREFS_PREFIX))
 }
 
+fn setup_seed() -> Result<Value> {
+    let setup_date = plist::Date::from_xml_format("2026-12-01T00:00:00Z").map_err(|err| errorf!("plist: {err}"))?;
+    Ok(dict([
+        ("SetupDone", b(true)),
+        ("SetupFinishedAllSteps", b(true)),
+        ("SetupState", s("SetupUsingAssistant")),
+        ("SetupVersion", int(11)),
+        ("ForceNoBuddy", b(true)),
+        ("SetupLastExit", Value::Date(setup_date)),
+        ("setupMigratorVersion", int(13)),
+        ("HSA2UpgradeMiniBuddy3Ran", b(true)),
+        ("PaymentMiniBuddy4Ran", b(true)),
+        ("Language", s("en-US")),
+        ("Locale", s("en_US")),
+    ]))
+}
+
+/// First-boot migration can leave only this launch marker. Accept just the
+/// observed binary schema, including a round trip to reject hidden extra data.
+pub fn repair_setup_seed(raw: &[u8]) -> Result<Vec<u8>> {
+    const KEY: &str = "lastPrepareLaunchSentinel";
+    let invalid = || errorf!("expected only the first-boot setup sentinel; preferences unchanged");
+    if raw.len() != 90 || !raw.starts_with(b"bplist00") {
+        return Err(invalid());
+    }
+    let old = unmarshal(raw)?;
+    let prefs = old.as_dictionary().filter(|d| d.len() == 1).ok_or_else(invalid)?;
+    let marker = prefs.get(KEY).ok_or_else(invalid)?;
+    let Some([Value::Date(_), n]) = marker.as_array().map(Vec::as_slice) else {
+        return Err(invalid());
+    };
+    if n != &int(1) || marshal_binary(&old)? != raw {
+        return Err(invalid());
+    }
+    let mut updated = setup_seed()?;
+    updated.as_dictionary_mut().unwrap().insert(KEY.into(), marker.clone());
+    marshal_binary(&updated)
+}
+
 /// Prepare the restore-time Data tree, preserving files that the guest has created.
 pub fn prepare_data(root: &Path, ikernel: &str, lockscreen: bool) -> Result<()> {
     prepare_data_with_island_fill(root, ikernel, lockscreen, "no")
@@ -83,23 +122,7 @@ pub fn prepare_data_with_island_fill(root: &Path, ikernel: &str, lockscreen: boo
     }
 
     let prefs = v.join("mobile/Library/Preferences");
-    let setup_date = plist::Date::from_xml_format("2026-12-01T00:00:00Z").map_err(|err| errorf!("plist: {err}"))?;
-    write_plist(
-        prefs.join("com.apple.purplebuddy.plist"),
-        &dict([
-            ("SetupDone", b(true)),
-            ("SetupFinishedAllSteps", b(true)),
-            ("SetupState", s("SetupUsingAssistant")),
-            ("SetupVersion", int(11)),
-            ("ForceNoBuddy", b(true)),
-            ("SetupLastExit", Value::Date(setup_date)),
-            ("setupMigratorVersion", int(13)),
-            ("HSA2UpgradeMiniBuddy3Ran", b(true)),
-            ("PaymentMiniBuddy4Ran", b(true)),
-            ("Language", s("en-US")),
-            ("Locale", s("en_US")),
-        ]),
-    )?;
+    write_plist(prefs.join("com.apple.purplebuddy.plist"), &setup_seed()?)?;
     let watch = is_watch(root);
     if watch {
         write_plist(
@@ -994,6 +1017,28 @@ mod tests {
     };
     use crate::util::testutil::TempDir;
     use std::collections::HashSet;
+
+    #[test]
+    fn setup_seed_repair_preserves_only_the_exact_migration_marker() {
+        let key = "lastPrepareLaunchSentinel";
+        let date = Value::Date(plist::Date::from_xml_format("2026-12-21T01:02:03Z").unwrap());
+        let marker = Value::Array(vec![date.clone(), int(1)]);
+        let raw = marshal_binary(&dict([(key, marker.clone())])).unwrap();
+        let repaired = repair_setup_seed(&raw).unwrap();
+        let mut prefs = unmarshal(&repaired).unwrap();
+        assert_eq!(prefs.as_dictionary_mut().unwrap().remove(key), Some(marker.clone()));
+        assert_eq!(prefs, setup_seed().unwrap());
+        assert!(repair_setup_seed(&repaired).is_err());
+        assert!(repair_setup_seed(&raw[..raw.len() - 1]).is_err());
+        for invalid in [
+            dict([(key, marker.clone()), ("Locale", s("fr_FR"))]),
+            dict([(key, Value::Array(vec![date, int(2)]))]),
+            dict([(key, Value::Array(vec![Value::Real(1.0), int(1)]))]),
+            dict([("lastPrepareLaunchSentineX", marker)]),
+        ] {
+            assert!(repair_setup_seed(&marshal_binary(&invalid).unwrap()).is_err());
+        }
+    }
 
     #[test]
     fn airplay_ntp_defaults_are_lossless_and_respect_explicit_choices() {

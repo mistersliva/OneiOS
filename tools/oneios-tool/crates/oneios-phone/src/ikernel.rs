@@ -22,6 +22,7 @@
 //! - `status`: what is staged, the root, the running processes.
 //! - `island`: saved Island preferences and installed SHA-256. `update --ultra-island` replaces an existing dylib.
 //! - `bench --hz 120 --step 36`: drag on the live runtime's touch axes. Use `--allow-treble` on a GSI.
+//! - `repair-setup-seed`: restore the install seed only for a stopped, migrated sentinel-only guest.
 //! - `log`: the boot's (or a run's, or the root preparation's) log, through `phone log`'s reader.
 //!
 //! The rules (`adb.rs`'s and these): the phone is named (`--serial` or ANDROID_SERIAL; never the only one attached)
@@ -46,6 +47,7 @@ mod home;
 mod mercury_cache;
 mod netbench;
 mod prepare_v54;
+mod setup_seed;
 mod transitions;
 
 pub use prepare_v54::guest::{compute_runtime_sha256, write_runtime_sha256};
@@ -120,6 +122,12 @@ pub enum CameraLenses {
 pub enum Command {
     /// Quarantine the generated ambient ClockPoster cache after repeated missing-descriptor crashes (iOS stopped).
     RepairAmbientClock,
+    /// Restore the install-time setup seed after first-boot migration left only its launch sentinel
+    RepairSetupSeed {
+        /// Allow a named Treble phone outside the default model list
+        #[arg(long)]
+        allow_treble: bool,
+    },
     /// Park takeover Mesa and Reims caches for a cold boot, or restore them after return.
     ColdGpuCache {
         /// Put the original caches back and retain the test caches separately.
@@ -2387,6 +2395,7 @@ pub fn main(serial: Option<&str>, command: Command) -> Result<i32> {
         Command::Stage { allow_treble: true, .. }
             | Command::PrepareV54 { allow_treble: true, .. }
             | Command::Bench { allow_treble: true, .. }
+            | Command::RepairSetupSeed { allow_treble: true }
     );
     let adb = connect_with_treble(serial, allow_treble)?;
     match command {
@@ -2439,6 +2448,7 @@ pub fn main(serial: Option<&str>, command: Command) -> Result<i32> {
         Command::Run { opts, timeout, program } => run(&adb, &opts, &program, timeout),
         Command::Boot { opts, gpu, extra } => boot(&adb, &opts, gpu, &extra).map(|_| 0),
         Command::Stop => stop(&adb).map(|_| 0),
+        Command::RepairSetupSeed { .. } => setup_seed::repair(&adb).map(|_| 0),
         Command::RepairAmbientClock => {
             adb.refuse_in_session()?;
             let reply = adb.root_ok(AMBIENT_CLOCK_REPAIR, "quarantining invalid ambient clock cache")?;

@@ -1558,3 +1558,11 @@ stock and prepared 24B156 launchd caches retain BackBoard's
 `com.apple.CARenderServer` listener. The [first-launch wait](native-runtime.md#call-services-and-backboard-startup)
 is in ikernel. It leaves CallKit listeners and cellular policy intact and
 requires no further launchd migration on an already synced root.
+
+### Native setup preferences after migration
+
+On a freshly prepared Mi A3 test root, the setup migrator left only the two-element
+`lastPrepareLaunchSentinel` value. For this specific state, stop the guest and run
+`oneios-tool phone ikernel repair-setup-seed --allow-treble`. The command backs up
+the original, keeps the sentinel and reapplies the installer defaults. It refuses a
+domain with additional keys. The backup path is printed on success.
