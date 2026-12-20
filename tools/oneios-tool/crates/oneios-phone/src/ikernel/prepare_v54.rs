@@ -380,10 +380,18 @@ pub(in crate::ikernel) fn remote_from_firmware(
     if let Some(ref dt) = tree {
         push_transfer(dt)?;
     }
-    push_transfer(&system)?;
-    push_transfer(&cryptex)?;
+    let mut push_with_key = |path: &Path| -> Result<()> {
+        push_transfer(path)?;
+        let key_path = PathBuf::from(format!("{}.key", path.display()));
+        if optional(&key_path)?.is_some_and(|m| m.is_file()) {
+            push_transfer(&key_path)?;
+        }
+        Ok(())
+    };
+    push_with_key(&system)?;
+    push_with_key(&cryptex)?;
     if let Some(ref app) = app_cryptex {
-        push_transfer(app)?;
+        push_with_key(app)?;
     }
 
     let remote_fw = format!("{STAGE}/.v54-firmware-{}", spec.build);

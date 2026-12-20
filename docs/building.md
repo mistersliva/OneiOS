@@ -2739,6 +2739,11 @@ and overlay. The builder uses a read-only OS mount and leaves its launchd cache 
 
 ## 10. Rust tools (`oneios-tool`)
 
+When preparing a new V54 root from host firmware, the phone tool accounts for
+each volume's optional regular `.key` sidecar in the storage check and transfer.
+Keep all firmware inputs private and outside version control. Existing roots
+continue to use on-device preparation.
+
 For `oneios-tool build gsi image`, install `fakeroot` and `e2fsdroid` alongside
 `mke2fs` on Linux. When available, the builder uses them for root ownership
 and Android filesystem metadata, including SELinux labels from the base GSI.

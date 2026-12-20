@@ -7,6 +7,10 @@ helper and kit builder.
 
 ### Project Treble iKernel GSI builder & flasher (`build gsi`, `phone gsi`)
 
+Initial V54 preparation from host firmware includes any regular `.key` file
+beside each selected volume in the private transfer to the phone. These
+files stay out of the GSI and repository.
+
 OneiOS's Project Treble GSI system targets **iOS 27.3 (`24C69`)** with the native **iKernel** runtime (full CPU/RAM/GPU
 resources, zero Gunyah virtualization) over unmodified `/vendor` Treble HALs, replacing the retired
 `scripts/treble/build-gsi.sh` and `scripts/phone/treble-standalone.sh` shell scripts:
