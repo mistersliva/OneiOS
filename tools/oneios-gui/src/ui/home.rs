@@ -223,22 +223,29 @@ fn workflows(p: &Pal) -> El {
         .grow(1.0)
         .min_w(280.0)
         .gap(2.0)
-        .child(group_label(p, "wf-treble-head", "Treble / Android One (Mi A3 laurel_sprout)", None))
+        .child(group_label(p, "wf-treble-head", "Project Treble / iKernel 27.3 GSI", None))
         .child(step(
             p,
             "wf-t1",
             &ic::MAGNIFYING_GLASS,
-            "1. Probe the hardware",
-            "phone hw, bridgectl treble, a64 selftest",
+            "1. Probe Treble hardware & partitions",
+            "phone gsi probe, dynamic super, VINTF HALs",
             Tab::Treble,
         ))
-        .child(step(p, "wf-t2", &ic::CODE, "2. Build the non-PAC table", "a64 lower, stage to the phone", Tab::Treble))
+        .child(step(
+            p,
+            "wf-t2",
+            &ic::DOWNLOAD,
+            "2. Stage iOS 27.3 (24C69) iKernel",
+            "runtime + direct 24C69 root (no Gunyah)",
+            Tab::Treble,
+        ))
         .child(step(
             p,
             "wf-t3",
             &ic::CUBE,
-            "3. Boot iOS (Treble Boot or slot _b)",
-            "Standalone launcher or the GSI",
+            "3. Build & flash iKernel GSI",
+            "build gsi image, fastbootd flash or slot _b",
             Tab::Treble,
         ));
     row().key("workflows").w_full().gap(24.0).flex_wrap().child(samsung).child(treble)

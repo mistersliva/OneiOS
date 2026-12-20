@@ -235,3 +235,83 @@ without walking sysfs).
   - **Expected proof lines on S24 Ultra (default config, no `hw-backend` set)**:
     - Identical to `main`: `hw: <bridge>: backend samsung (the default)` everywhere, `gpu: 3D` via KGSL, `pen=auto`,
       `encoder=auto`, no `treble probe` overhead.
+
+## 7. iOS 27.3 (`24C69`) iKernel Project Treble GSI System
+
+OneiOS's Project Treble GSI system runs the native **iKernel** runtime (`engine=ikernel`, zero Gunyah virtualization)
+directly over unmodified `/vendor` Treble HALs so iOS 27.3 (`24C69`) has full access to all host CPU cores, on-demand
+RAM, and GPU resources. All build, root preparation, flashing, and lifecycle commands live in the Rust CLI
+(`oneios-tool build gsi`, `oneios-tool phone gsi`) and desktop GUI (`tools/oneios-gui`), retiring the legacy
+`scripts/treble/build-gsi.sh` and `scripts/phone/treble-standalone.sh` shell scripts.
+
+### End-to-End iKernel 27.3 Treble GSI Workflow
+
+```sh
+# 1. Inspect the connected ADB or Fastboot/Fastbootd device (slots, dynamic super, FBE, GPU, DRM, VINTF HALs)
+oneios-tool phone gsi probe
+
+# 2. Build the iKernel runtime, GPU host, and guest kit (or use `build all --profile 24C69 --with-ikernel`)
+oneios-tool build ikernel rust gpu guest
+
+# 3. Stage the iKernel runtime (with verified runtime.sha256) and prepare a fresh iOS 27.3 (24C69) root
+#    directly from verified IPSW firmware inputs (no hosted XNU image/manifest.json or prior 24B156 root needed)
+oneios-tool phone gsi stage \
+  --runtime out/stage/runtime \
+  --profile 24C69 \
+  --firmware inputs/ios-27.3-24C69-iPhone18-2
+
+# 4. Build a redistributable Apple-free flashable GSI image from any base TrebleDroid/AOSP/LineageOS GSI
+#    (no root required on Linux host; strips Android UI, lmkd, and com.android.virt; installs FBE-safe iKernel init)
+oneios-tool build gsi image \
+  --base inputs/treble-base-gsi.img \
+  --out out/treble/oneios-ikernel-27.3-gsi.img
+
+# 5a. Flash over Fastboot / userspace Fastbootd (supports dynamic `super` partitions and legacy static A/B)
+oneios-tool phone gsi flash \
+  --image out/treble/oneios-ikernel-27.3-gsi.img \
+  --slot b \
+  [--vbmeta out/vbmeta.img --disable-verity] \
+  [--delete-product] \
+  [--reboot]
+
+# 5b. Or clone slot _a -> slot _b in-place over ADB on legacy static A/B devices (slot _a stays untouched)
+oneios-tool phone gsi install-slot-b [--reboot]
+
+# 5c. Or test live without flashing via the standalone Treble launcher (stops Android + HWC, boots iKernel 27.3)
+oneios-tool phone gsi standalone start
+oneios-tool phone gsi standalone stop
+
+# 6. Switch slots or confirm a good boot (works over both ADB bootctl and Fastboot set_active)
+oneios-tool phone gsi switch-ios [--reboot]
+oneios-tool phone gsi switch-android [--reboot]
+oneios-tool phone gsi mark-good
+```
+
+### Key iKernel + Treble Runtime Fixes for 27.3 (`24C69`) GSIs (Host-Tested, Not Yet Phone-Booted)
+
+- **FBE & AIDL Composer Init (`scripts/treble/oneios-treble.rc`, `oneios-treble-init.sh`)**: triggers cleanly on both
+  FBE-encrypted (`ro.crypto.state=encrypted`) and unencrypted devices (replacing the old `on nonencrypted`-only hook),
+  stops both HIDL (`hwcomposer-2-*`) and Android 13–17 AIDL (`hwcomposer-3`, `graphics.composer-3`,
+  `qti.hardware.display.composer-service`, `samsung.hardware.graphics.composer`) composers, sets `oom_score_adjust 0`,
+  binds USB configfs ADB dynamically across non-`g1`/`b.1` gadgets, strips crash-looping `lmkd.rc` and Gunyah's
+  `com.android.virt` APEX, and launches `xnuhost --mode ikernel` directly without hosted `image/manifest.json`.
+- **Non-Adreno GPU & Stripped-GSI Support (`runtime/xnuhost/src/ikernel_host/`, `runtime/ikernel-gpuhost/src/ndk.rs`)**:
+  gates Mesa Turnip (`libvulkan_freedreno.so`) + `TU_DEBUG=nocb` on `/dev/kgsl-3d0` so Mali, Exynos Xclipse, MediaTek,
+  and PowerVR Treble devices cleanly use their vendor Vulkan ICD; sets `IKERNEL_SCANOUT_UBWC=0` when `/dev/kgsl-3d0` is
+  absent so gralloc allocates verifiable linear scanout buffers (`CPU_READ_RARELY`); makes `libmediandk.so` optional
+  for direct `ScanoutWindow` KMS scanout; enables shader cache env on all Android hosts.
+- **Treble Hardware Defaults & Dynamic PPI**: unlisted non-Samsung Treble phones default to `hw-backend=treble` with
+  `hw-backend-fallback=1` across all bridges while keeping Galaxy S24 Ultra (`SM-S928`) defaults 100% unchanged;
+  `ikernel-ppi` auto-computes from DRM connector physical `mm_width`/`mm_height` when unset; `battery` and `thermal`
+  fall back cleanly from missing AIDL HALs to Treble `discover_power_supplies` / `TrebleZones`; `net_uplink` discovers
+  primary STA Wi-Fi interface via `discover_wifi_iface`; `touch.rs` scans `event0..64` and supports generic Treble
+  direct-touchscreen `KEY_WAKEUP` without ever grabbing side keys; `runtime/ikernel/src/proc.rs` enables
+  `wait_for_backboard()` and the hung-`backboardd` watchdog for iOS 27.3 (`24C69`).
+- **55 °C Battery Safeguard (`runtime/xnuhost/src/ikernel_host/thermal_link.rs`)**: enforced by default inside
+  `ThermalAlsLink` in `session-mode=takeover` (standalone GSI and OneOS takeover alike), requesting return and
+  latching a 60% CPU ceiling (`uclamp.max = 614`) at >= 55.0 °C battery temperature even when the case is cool or
+  another cap is active.
+- **Validation status**: All Rust unit/integration suites passed on the Linux build host (not yet booted on a phone;
+  no ADB device attached during this build). Proof lines on first Treble phone boot: `ikernel: cpus=... ram=all`,
+  `ikernel: hw backends: ... treble`, `memory: oom_score_adj ... raised to 0`, `gpu-host: listening on
+  @oneios-ikernel-gpu`, `BootedOSVersion = 24C69`, `guest ready: first frame`.

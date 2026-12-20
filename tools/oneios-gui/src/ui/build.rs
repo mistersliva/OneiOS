@@ -96,8 +96,8 @@ fn targets(s: &Studio, p: &Pal) -> El {
             s,
             p,
             "bt-all",
-            "Complete iOS 27.2.1 build",
-            "oneios-tool build all — kernel, guest components, runtime package and image",
+            "Complete iOS 27.3 build",
+            "oneios-tool build all --profile 24C69 --with-ikernel",
             None,
             BuildTarget::CompleteBuild,
             |s| {
@@ -116,6 +116,53 @@ fn targets(s: &Studio, p: &Pal) -> El {
             |s| {
                 let spec = commands::build_oneios_tool(&s.paths);
                 s.run_build(BuildTarget::OneiosTool, Ok(spec))
+            },
+        ))
+        .child(target_row(
+            s,
+            p,
+            "bt-ikernel",
+            "iKernel runtime & GPU host",
+            "oneios-tool build ikernel rust gpu guest",
+            None,
+            BuildTarget::Ikernel,
+            |s| {
+                let spec = commands::build_ikernel(&s.paths);
+                s.run_build(BuildTarget::Ikernel, Ok(spec))
+            },
+        ))
+        .child(target_row(
+            s,
+            p,
+            "bt-gsi",
+            "iOS 27.3 iKernel Treble GSI",
+            "oneios-tool build gsi image --engine ikernel --ios-build 24C69",
+            Some(
+                row()
+                    .gap(8.0)
+                    .child(
+                        field(p, "in-b-gsi-base", &s.inputs.gsi_base_img, "base GSI .img", |s: &mut Studio| {
+                            &mut s.inputs.gsi_base_img
+                        })
+                        .grow(1.0),
+                    )
+                    .child(
+                        field(p, "in-b-gsi-out", &s.inputs.gsi_out_img, "output .img", |s: &mut Studio| {
+                            &mut s.inputs.gsi_out_img
+                        })
+                        .grow(1.0),
+                    ),
+            ),
+            BuildTarget::TrebleGsi,
+            |s| {
+                let spec = commands::build_gsi_image(
+                    &s.paths,
+                    &s.inputs.gsi_base_img.text,
+                    &s.inputs.gsi_out_img.text,
+                    None,
+                    false,
+                );
+                s.run_build(BuildTarget::TrebleGsi, spec)
             },
         ))
         .child(target_row(

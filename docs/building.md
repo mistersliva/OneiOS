@@ -3064,9 +3064,11 @@ workspace, kept out of `tools/oneios-tool/Cargo.toml`, and carries Rune's requir
 It has five pages (`mod+1`..`mod+5`, `mod` = Ctrl on Linux and Windows, Cmd on macOS): **Home** (the connected phone's
 mode, classified as Treble Boot (iOS), Samsung / OneOS, Treble / Android One or Fastboot, one sentence on what to do
 next and that action as the prominent button), **Samsung / OneOS** (switch, return, status, staging, the OneOS app,
-the `xnuhost.conf` switch table), **Treble / Android One** (live card, hardware probe, non-PAC
-`a64-patch-table.bin`, `treble-standalone.sh`, and the slot `_b` GSI behind an arm switch), **Build** (the targets,
-a non-default `HOSTED_OUT` required for kernel builds, and the fast host tests without QEMU) and **Logs** (live
+the `xnuhost.conf` switch table), **Treble / Android One** (live card, `phone gsi probe`, iOS 27.3 `24C69` iKernel
+staging, standalone `build gsi image`, Fastboot/Fastbootd flashing and slot `_b` management behind an arm switch, live
+iKernel standalone launcher, and optional legacy non-PAC `a64-patch-table.bin`), **Build** (the targets including
+`build all --profile 24C69 --with-ikernel`, `build ikernel`, and `build gsi image`, a non-default `HOSTED_OUT`
+required for kernel builds, and the fast host tests without QEMU) and **Logs** (live
 on-phone logs from `logs/` and `session/`, pulls, saved sessions, analyzers, a virtualized viewer, copy and Markdown
 bug reports). `mod+k` opens the command palette, `mod+b` the sidebar, `mod+j` the console drawer, `mod+r` rescans,
 `mod+shift+t` switches dark and light. Device scans, file reads, pulls and snapshots run on worker threads; live log

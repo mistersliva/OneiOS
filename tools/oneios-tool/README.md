@@ -1,8 +1,33 @@
 # oneios-tool: OneiOS's host tools in Rust
 
-`oneios-tool build all --profile 24B156` runs the complete fetch, kernel, guest, helper, runtime-package, SAPD-kit
-and image flow with shared caches and full available-CPU parallelism. `oneios-tool build --help` also lists every
-standalone fetch, kernel, runtime, ikernel, guest, image, package, helper and kit builder.
+`oneios-tool build all --profile 24C69 --with-ikernel` (or `--profile 24B156`) runs the complete fetch, kernel,
+guest, helper, runtime-package, SAPD-kit and image flow with shared caches and full available-CPU parallelism.
+`oneios-tool build --help` also lists every standalone fetch, kernel, runtime, ikernel, gsi, guest, image, package,
+helper and kit builder.
+
+### Project Treble iKernel GSI builder & flasher (`build gsi`, `phone gsi`)
+
+OneiOS's Project Treble GSI system targets **iOS 27.3 (`24C69`)** with the native **iKernel** runtime (full CPU/RAM/GPU
+resources, zero Gunyah virtualization) over unmodified `/vendor` Treble HALs, replacing the retired
+`scripts/treble/build-gsi.sh` and `scripts/phone/treble-standalone.sh` shell scripts:
+
+- `oneios-tool build gsi transform <ROOTFS_DIR>` — strips Android UI, `lmkd.rc`, and `com.android.virt` (Gunyah),
+  patches `init.rc`, installs FBE-safe `oneios-treble.rc` + `oneios-treble-init` for iKernel 27.3, and sets
+  `build.prop` idempotently.
+- `oneios-tool build gsi image --base <BASE_GSI.img> --out <OUT.img> [--raw] [--size-mib N] [--stage-runtime DIR]` —
+  builds a flashable sparse (or raw) ext4 GSI from any base sparse/raw ext4 or EROFS GSI on Linux without root
+  (refusing any Apple files via `oneios-package` checks), emitting `.sha256` and `.json` metadata.
+- `oneios-tool build gsi assets --out <DIR>` — renders `oneios-treble.rc` and `oneios-treble-init` for inspection.
+- `oneios-tool phone gsi probe [--json]` — inspects ADB or Fastboot/Fastbootd devices (slots, dynamic `super`, FBE,
+  GPU class, DRM, VINTF HALs, staged iKernel 27.3 root).
+- `oneios-tool phone gsi stage --runtime DIR [--profile 24C69] [--firmware DIR | --image DIR] [--config FILE]` —
+  stages the iKernel runtime with verified `runtime.sha256`, prepares a direct first-time 24C69 `ikernel-root` +
+  `disks/disk0s1` (no hosted XNU image or prior 24B156 root required), and configures `hw-backend=auto`.
+- `oneios-tool phone gsi flash --image IMG [--slot b|a|current] [--vbmeta IMG --disable-verity] [--delete-product] [--allow-slot-a] [--reboot] [--dry-run]` —
+  flashes over Fastboot / userspace Fastbootd (dynamic `super` or static A/B, keeping slot `_a` protected by default).
+- `oneios-tool phone gsi install-slot-b [--reboot]` — safe on-device A/B slot `_b` clone + transform (legacy static A/B).
+- `oneios-tool phone gsi switch-ios [--reboot]`, `switch-android [--reboot]`, `mark-good`, `export-img <OUT.img> [--raw]`.
+- `oneios-tool phone gsi standalone <start|stop|status> [--engine ikernel|xnu]` — live ADB standalone Treble Boot.
 `build --progress json` emits `@@BUILD_PROGRESS ` records on stderr for the desktop GUI and other clients.
 Builds emit phase changes, completed units, measured units per second, and a phase ETA when available.
 The guest builder uses `UniXNU/NativeMetal` (`NativeAdrenoMetalV2`) by default for `xnuhost` (zero `metal2vulkan`/Turnip

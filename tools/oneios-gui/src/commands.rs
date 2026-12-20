@@ -197,18 +197,102 @@ pub fn treble_live_telemetry(paths: &RepoPaths, serial: Option<&str>) -> Command
     push_serial_flag(&mut args, serial);
     args.push("shell".to_string());
     args.push(concat!(
-        "echo '=== Treble Boot Status ==='; ",
+        "echo '=== Treble iKernel Boot Status ==='; ",
         "echo \"slot:       $(getprop ro.boot.slot_suffix)\"; ",
-        "echo \"standalone: $(getprop ro.oneios.treble.standalone)\"; ",
+        "echo \"standalone: $(getprop ro.oneios.treble.standalone) (engine=$(getprop ro.oneios.treble.engine))\"; ",
+        "echo \"dynamic:    $(getprop ro.boot.dynamic_partitions) crypto=$(getprop ro.crypto.state)\"; ",
         "echo \"model:      $(getprop ro.product.model) ($(getprop ro.product.device))\"; ",
         "echo \"uid:        $(id -u)\"; ",
         "echo \"xnuhost:    $(pidof xnuhost || echo not-running)\"; ",
+        "echo \"ikernel:    $(pidof ikernel || echo not-running)\"; ",
+        "echo \"gpu-host:   $(pidof ikernel-gpuhost || echo not-running)\"; ",
         "echo '=== Live Logs ==='; ",
         "ls -lh /data/local/tmp/oneios/logs/*.log /data/local/tmp/oneios/session/*.log 2>/dev/null || true; ",
         "echo '=== Recent Boot Milestones ==='; ",
-        "grep -E 'guest ready|first frame|frame:|metal2vulkan|kgsl|panic\\(|fatal|SIGILL|oneios-cpu:' /data/local/tmp/oneios/logs/xnuhost.log 2>/dev/null | tail -n 15 || true"
+        "grep -E 'ikernel:|gpu-host:|guest ready|first frame|frame:|hw:|battery safeguard|panic\\(|fatal' /data/local/tmp/oneios/logs/xnuhost.log 2>/dev/null | tail -n 15 || true"
     ).to_string());
     CommandSpec::new("adb", args, "Treble Boot Live Telemetry").with_cwd(paths.root.clone())
+}
+
+pub fn phone_gsi_probe(paths: &RepoPaths, serial: Option<&str>) -> CommandSpec {
+    let mut args = vec!["phone".to_string()];
+    push_serial_flag(&mut args, serial);
+    args.extend(["gsi".to_string(), "probe".to_string()]);
+    oneios_tool_cmd(paths, args, "GSI Device & Partition Probe (phone gsi probe)")
+}
+
+pub fn phone_gsi_stage(
+    paths: &RepoPaths,
+    serial: Option<&str>,
+    runtime_dir: &str,
+    firmware_dir: Option<&str>,
+    image_dir: Option<&str>,
+    profile: &str,
+) -> Result<CommandSpec, String> {
+    let rt = runtime_dir.trim();
+    if rt.is_empty() {
+        return Err("Runtime directory path cannot be empty.".to_string());
+    }
+    let mut args = vec!["phone".to_string()];
+    push_serial_flag(&mut args, serial);
+    args.extend([
+        "gsi".to_string(),
+        "stage".to_string(),
+        "--runtime".to_string(),
+        rt.to_string(),
+        "--profile".to_string(),
+        if profile.trim().is_empty() { "24C69".to_string() } else { profile.trim().to_string() },
+    ]);
+    if let Some(fw) = firmware_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--firmware".to_string());
+        args.push(fw.to_string());
+    }
+    if let Some(img) = image_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--image".to_string());
+        args.push(img.to_string());
+    }
+    Ok(oneios_tool_cmd(paths, args, "Stage iOS 27.3 iKernel Payload"))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn phone_gsi_flash(
+    paths: &RepoPaths,
+    serial: Option<&str>,
+    image_path: &str,
+    slot: &str,
+    vbmeta_path: Option<&str>,
+    disable_verity: bool,
+    delete_product: bool,
+    reboot: bool,
+) -> Result<CommandSpec, String> {
+    let img = image_path.trim();
+    if img.is_empty() {
+        return Err("GSI image path is required for flashing.".to_string());
+    }
+    let mut args = vec!["phone".to_string()];
+    push_serial_flag(&mut args, serial);
+    args.extend([
+        "gsi".to_string(),
+        "flash".to_string(),
+        "--image".to_string(),
+        img.to_string(),
+        "--slot".to_string(),
+        if slot.trim().is_empty() { "b".to_string() } else { slot.trim().to_string() },
+    ]);
+    if let Some(vb) = vbmeta_path.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--vbmeta".to_string());
+        args.push(vb.to_string());
+    }
+    if disable_verity {
+        args.push("--disable-verity".to_string());
+    }
+    if delete_product {
+        args.push("--delete-product".to_string());
+    }
+    if reboot {
+        args.push("--reboot".to_string());
+    }
+    Ok(oneios_tool_cmd(paths, args, "Flash iKernel GSI (Fastboot/Fastbootd)"))
 }
 
 pub fn a64_selftest(paths: &RepoPaths) -> CommandSpec {
@@ -264,14 +348,11 @@ pub fn treble_standalone(
     if !matches!(action, "start" | "stop" | "status") {
         return Err(format!("Unknown standalone action: {action}"));
     }
-    let script = paths.script("scripts/phone/treble-standalone.sh");
-    let mut args = vec![script.display().to_string()];
-    if let Some(ser) = serial.filter(|s| !s.trim().is_empty()) {
-        args.push("--serial".to_string());
-        args.push(ser.trim().to_string());
-    }
-    args.push(action.to_string());
+    let mut args = vec!["phone".to_string()];
+    push_serial_flag(&mut args, serial);
+    args.extend(["gsi".to_string(), "standalone".to_string(), action.to_string()]);
     if action == "start" {
+        args.extend(["--engine".to_string(), "ikernel".to_string()]);
         if let Some(c) = cpus.filter(|s| !s.trim().is_empty()) {
             args.push("--cpus".to_string());
             args.push(c.trim().to_string());
@@ -285,7 +366,7 @@ pub fn treble_standalone(
             args.push(t.trim().to_string());
         }
     }
-    Ok(CommandSpec::new("sh", args, format!("Treble Standalone: {action}")).with_cwd(paths.root.clone()))
+    Ok(oneios_tool_cmd(paths, args, format!("Treble Standalone (iKernel): {action}")))
 }
 
 pub fn treble_gsi(
@@ -298,16 +379,12 @@ pub fn treble_gsi(
     if !matches!(action, "install-slot-b" | "switch-ios" | "switch-android" | "mark-good" | "export-img") {
         return Err(format!("Unknown GSI action: {action}"));
     }
-    let script = paths.script("scripts/treble/build-gsi.sh");
-    let mut args = vec![script.display().to_string()];
-    if let Some(ser) = serial.filter(|s| !s.trim().is_empty()) {
-        args.push("--serial".to_string());
-        args.push(ser.trim().to_string());
-    }
+    let mut args = vec!["phone".to_string()];
+    push_serial_flag(&mut args, serial);
+    args.extend(["gsi".to_string(), action.to_string()]);
     if reboot && matches!(action, "install-slot-b" | "switch-ios" | "switch-android") {
         args.push("--reboot".to_string());
     }
-    args.push(action.to_string());
     if action == "export-img" {
         let out = export_out
             .map(str::trim)
@@ -315,7 +392,7 @@ pub fn treble_gsi(
             .ok_or_else(|| "export-img requires an output .img path.".to_string())?;
         args.push(out.to_string());
     }
-    Ok(CommandSpec::new("sh", args, format!("Treble GSI: {action}")).with_cwd(paths.root.clone()))
+    Ok(oneios_tool_cmd(paths, args, format!("Treble GSI: {action}")))
 }
 
 // ============================================================================
@@ -336,13 +413,61 @@ pub fn build_oneios_tool(paths: &RepoPaths) -> CommandSpec {
     .with_cwd(paths.root.clone())
 }
 
-/// Build every hosted-iOS dependency and the final image with one progress stream.
+/// Build the complete iOS 27.3 (`24C69`) iKernel runtime, guest kit, kernel, and image with one progress stream.
 pub fn build_everything(paths: &RepoPaths) -> CommandSpec {
     oneios_tool_cmd(
         paths,
-        ["build", "--progress", "json", "all", "--profile", "24B156"].map(str::to_owned).to_vec(),
-        "Build Complete iOS 27.2.1 Runtime and Image",
+        ["build", "--progress", "json", "all", "--profile", "24C69", "--with-ikernel"].map(str::to_owned).to_vec(),
+        "Build Complete iOS 27.3 iKernel Runtime and Image",
     )
+}
+
+pub fn build_ikernel(paths: &RepoPaths) -> CommandSpec {
+    oneios_tool_cmd(
+        paths,
+        ["build", "--progress", "json", "ikernel", "rust", "gpu", "guest"].map(str::to_owned).to_vec(),
+        "Build iKernel Runtime, GPU Host & Guest Kit",
+    )
+}
+
+pub fn build_gsi_image(
+    paths: &RepoPaths,
+    base_img: &str,
+    out_img: &str,
+    stage_runtime: Option<&str>,
+    raw: bool,
+) -> Result<CommandSpec, String> {
+    let base = base_img.trim();
+    let out = out_img.trim();
+    if base.is_empty() {
+        return Err("Base Treble GSI image path (--base) is required.".to_string());
+    }
+    if out.is_empty() {
+        return Err("Output OneiOS GSI image path (--out) is required.".to_string());
+    }
+    let mut args = vec![
+        "build".to_string(),
+        "--progress".to_string(),
+        "json".to_string(),
+        "gsi".to_string(),
+        "image".to_string(),
+        "--base".to_string(),
+        base.to_string(),
+        "--out".to_string(),
+        out.to_string(),
+        "--engine".to_string(),
+        "ikernel".to_string(),
+        "--ios-build".to_string(),
+        "24C69".to_string(),
+    ];
+    if let Some(rt) = stage_runtime.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--stage-runtime".to_string());
+        args.push(rt.to_string());
+    }
+    if raw {
+        args.push("--raw".to_string());
+    }
+    Ok(oneios_tool_cmd(paths, args, "Build iOS 27.3 iKernel Treble GSI"))
 }
 
 pub fn build_runtime(paths: &RepoPaths, stage_dir: &str) -> Result<CommandSpec, String> {
@@ -397,7 +522,7 @@ pub fn build_prelink(paths: &RepoPaths, kernel_macho: &str) -> Result<CommandSpe
                 .ok_or_else(|| format!("{} is missing its kernel profile", record.display()))?
                 .to_owned()
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => "24B156".to_owned(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => "24C69".to_owned(),
         Err(e) => return Err(format!("{}: {e}", record.display())),
     };
     Ok(oneios_tool_cmd(
@@ -600,7 +725,7 @@ mod tests {
     #[test]
     fn complete_build_uses_one_progress_stream() {
         let command = build_everything(&dummy_paths());
-        assert_eq!(command.args, ["build", "--progress", "json", "all", "--profile", "24B156"]);
+        assert_eq!(command.args, ["build", "--progress", "json", "all", "--profile", "24C69", "--with-ikernel"]);
     }
 
     #[test]
@@ -620,10 +745,62 @@ mod tests {
     fn builds_treble_gsi_and_standalone_commands() {
         let paths = dummy_paths();
         let gsi = treble_gsi(&paths, Some("abc123"), "install-slot-b", false, None).unwrap();
-        assert_eq!(gsi.args, vec!["/repo/scripts/treble/build-gsi.sh", "--serial", "abc123", "install-slot-b"]);
+        assert_eq!(gsi.program, "/repo/bin/oneios-tool");
+        assert_eq!(gsi.args, vec!["phone", "-s", "abc123", "gsi", "install-slot-b"]);
 
         let gsi_reboot = treble_gsi(&paths, Some("abc123"), "switch-ios", true, None).unwrap();
         assert!(gsi_reboot.args.contains(&"--reboot".to_string()));
+
+        let flash = phone_gsi_flash(
+            &paths,
+            Some("abc123"),
+            "out/treble/oneios-gsi.img",
+            "b",
+            Some("out/treble/vbmeta.img"),
+            true,
+            true,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            flash.args,
+            vec![
+                "phone",
+                "-s",
+                "abc123",
+                "gsi",
+                "flash",
+                "--image",
+                "out/treble/oneios-gsi.img",
+                "--slot",
+                "b",
+                "--vbmeta",
+                "out/treble/vbmeta.img",
+                "--disable-verity",
+                "--delete-product"
+            ]
+        );
+
+        let build_gsi =
+            build_gsi_image(&paths, "inputs/base-gsi.img", "out/treble/oneios-gsi.img", None, false).unwrap();
+        assert_eq!(
+            build_gsi.args,
+            vec![
+                "build",
+                "--progress",
+                "json",
+                "gsi",
+                "image",
+                "--base",
+                "inputs/base-gsi.img",
+                "--out",
+                "out/treble/oneios-gsi.img",
+                "--engine",
+                "ikernel",
+                "--ios-build",
+                "24C69"
+            ]
+        );
 
         let standalone = treble_standalone(
             &paths,
@@ -634,6 +811,10 @@ mod tests {
             Some("/data/local/tmp/oneios/config/a64-patch-table.bin"),
         )
         .unwrap();
+        assert_eq!(standalone.program, "/repo/bin/oneios-tool");
+        assert!(standalone.args.contains(&"gsi".to_string()));
+        assert!(standalone.args.contains(&"standalone".to_string()));
+        assert!(standalone.args.contains(&"ikernel".to_string()));
         assert!(standalone.args.contains(&"--cpus".to_string()));
         assert!(standalone.args.contains(&"--ram".to_string()));
         assert!(standalone.args.contains(&"--table".to_string()));

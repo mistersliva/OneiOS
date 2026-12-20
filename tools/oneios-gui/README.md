@@ -28,14 +28,18 @@ frame with 10 pt corners, inset 8 pt from the window's edges.
      display restart and `phone pull-log`; `phone stage runtime|runtime-asis` and `phone manifest DIR --stage`;
      `oneios-tool app install|stage-scripts|version|doctor`; the `xnuhost.conf` switch table (`phone conf
      show|set|unset|clear` and `oneios-tool switches --json`), filterable, one click per value.
-  3. **Treble / Android One:** a live card (mode, slot, xnuhost) with telemetry, follow and pull; then four numbered
-     steps: hardware probe (`phone hw`, `bridgectl treble`, `a64 selftest`), the non-PAC A64 table (`a64 lower`, stage
-     to `config/a64-patch-table.bin`), the standalone launcher (`scripts/phone/treble-standalone.sh`
-     start|stop|status), and the slot `_b` GSI (`scripts/treble/build-gsi.sh`), whose writes stay disabled until
-     **Arm slot _b writes** is on (`--reboot` is a second switch, off by default; `export-img` is read-only and always
-     available).
-  4. **Build:** one-click `oneios-tool build all` (fetch, kernel, Metal RT/camera/sapd/FairPlay, runtime package,
-     and image), or individual `oneios-tool build runtime`, kernel/prelink, image and OneOS APK actions, plus the fast host tests
+  3. **Treble / Android One:** a live card (mode, slot, dynamic `super`, FBE crypto, staged iKernel build,
+     `xnuhost`/`ikernel` PIDs) with `phone gsi probe`, telemetry, follow and pull; then six numbered sections routed
+     through `oneios-tool`: hardware & partition probe (`phone gsi probe`, `phone hw`, `bridgectl treble`), iOS 27.3
+     (`24C69`) iKernel payload staging (`phone gsi stage`), host-side flashable iKernel GSI builder (`build gsi image`,
+     no Gunyah, no Apple files), Fastboot/Fastbootd flasher and A/B slot manager (`phone gsi flash`, `install-slot-b`,
+     `switch-ios`, `switch-android`, `mark-good`, `export-img`) whose partition writes stay disabled until **Arm
+     partition/slot writes** is on (`--reboot`, `--disable-verity`, and `--delete-product` are separate switches), the
+     live standalone iKernel launcher (`phone gsi standalone start|stop|status`), and the optional legacy non-PAC A64
+     table section (`a64 lower`, `a64 selftest`).
+  4. **Build:** one-click `oneios-tool build all --profile 24C69 --with-ikernel` (fetch, kernel, guest components,
+     iKernel, runtime package, and image), plus standalone `oneios-tool build ikernel`, `build gsi image`, `build
+     runtime`, kernel/prelink, image and OneOS APK actions, plus the fast host tests
      (`runtime/host-tests.sh` without `QEMU=1`, `kernel/tests/host.sh`, `cargo test` for oneios-tool); each row shows
      its last status and the running build's phase, completed work, measured speed, ETA or elapsed time. The same
      live progress appears in the console drawer.

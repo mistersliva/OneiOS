@@ -84,8 +84,15 @@ pub struct ConnectedDevice {
     pub active_slot: String,
     pub treble_enabled: Option<bool>,
     pub treble_standalone: bool,
+    pub treble_engine: String,
+    pub dynamic_partitions: Option<bool>,
+    pub crypto_state: String,
+    pub staged_ikernel_build: String,
+    pub fastboot_userspace: bool,
     pub xnuhost_running: bool,
     pub xnuhost_pids: String,
+    pub ikernel_pids: String,
+    pub ikernel_gpu_pids: String,
     pub has_oneos_app: bool,
     pub has_oneios_root_sh: bool,
     pub root_status: String,
@@ -119,21 +126,30 @@ impl ConnectedDevice {
     /// Concise 1-line runtime summary for headers and cards.
     pub fn runtime_summary(&self) -> String {
         if self.connection == ConnectionKind::Fastboot {
-            return "Bootloader / Fastboot ready".to_string();
+            return if self.fastboot_userspace {
+                "Userspace fastbootd ready (dynamic partitions)".to_string()
+            } else {
+                "Bootloader / Fastboot ready".to_string()
+            };
         }
         if !self.is_online_adb() {
             return format!("ADB {}", self.state);
         }
+        let eng = if self.treble_engine.is_empty() { "ikernel" } else { self.treble_engine.as_str() };
         match self.platform {
             DevicePlatform::TrebleBoot => {
-                if self.xnuhost_running {
-                    format!("Zero-Android Treble GSI · xnuhost live (PID {})", self.xnuhost_pids)
+                if !self.ikernel_pids.is_empty() {
+                    format!("Treble iKernel GSI · ikernel live (PID {})", self.ikernel_pids)
+                } else if self.xnuhost_running {
+                    format!("Treble {eng} GSI · xnuhost live (PID {})", self.xnuhost_pids)
                 } else {
-                    "Zero-Android Treble GSI · xnuhost idle".to_string()
+                    format!("Treble {eng} GSI · idle")
                 }
             }
             DevicePlatform::SamsungOneOs => {
-                if self.xnuhost_running {
+                if !self.ikernel_pids.is_empty() {
+                    format!("OneOS side-by-side · iKernel live (PID {})", self.ikernel_pids)
+                } else if self.xnuhost_running {
                     format!("OneOS side-by-side · xnuhost live (PID {})", self.xnuhost_pids)
                 } else if self.has_oneos_app {
                     "OneOS app installed · ready to switch".to_string()
@@ -142,10 +158,12 @@ impl ConnectedDevice {
                 }
             }
             DevicePlatform::AndroidOneTreble => {
-                if self.xnuhost_running {
+                if !self.ikernel_pids.is_empty() {
+                    format!("Treble Android · iKernel live (PID {})", self.ikernel_pids)
+                } else if self.xnuhost_running {
                     format!("Treble Android · xnuhost live (PID {})", self.xnuhost_pids)
                 } else {
-                    "Treble Android host · ready for standalone or slot _b GSI".to_string()
+                    "Treble Android host · ready for iKernel 27.3 GSI".to_string()
                 }
             }
             _ => {
@@ -298,8 +316,14 @@ pub struct AdbProbeInfo {
     pub active_slot: String,
     pub treble_enabled: Option<bool>,
     pub treble_standalone: bool,
+    pub treble_engine: String,
+    pub dynamic_partitions: Option<bool>,
+    pub crypto_state: String,
+    pub staged_ikernel_build: String,
     pub has_oneui: bool,
     pub xnuhost_pids: String,
+    pub ikernel_pids: String,
+    pub ikernel_gpu_pids: String,
     pub root_status: String,
     pub has_oneos_app: bool,
     pub has_oneios_root_sh: bool,
@@ -337,11 +361,33 @@ pub fn parse_adb_probe(output: &str) -> AdbProbeInfo {
             "treble_standalone" => {
                 info.treble_standalone = v == "1" || v.eq_ignore_ascii_case("true");
             }
+            "treble_engine" => {
+                info.treble_engine = v.to_string();
+            }
+            "dynamic_partitions" => {
+                if v == "true" || v == "1" {
+                    info.dynamic_partitions = Some(true);
+                } else if v == "false" || v == "0" {
+                    info.dynamic_partitions = Some(false);
+                }
+            }
+            "crypto_state" => {
+                info.crypto_state = v.to_string();
+            }
+            "ikernel_build" => {
+                info.staged_ikernel_build = v.to_string();
+            }
             "oneui" => {
                 info.has_oneui = !v.is_empty();
             }
             "xnuhost_pid" => {
                 info.xnuhost_pids = v.to_string();
+            }
+            "ikernel_pid" => {
+                info.ikernel_pids = v.to_string();
+            }
+            "ikernel_gpu_pid" => {
+                info.ikernel_gpu_pids = v.to_string();
             }
             "uid" => uid = v.to_string(),
             "su" => su_path = v.to_string(),
@@ -471,8 +517,15 @@ pub fn scan_devices(paths: &RepoPaths) -> DeviceScanReport {
                         },
                         treble_enabled: probe.treble_enabled,
                         treble_standalone: probe.treble_standalone,
-                        xnuhost_running: !probe.xnuhost_pids.is_empty(),
+                        treble_engine: probe.treble_engine,
+                        dynamic_partitions: probe.dynamic_partitions,
+                        crypto_state: probe.crypto_state,
+                        staged_ikernel_build: probe.staged_ikernel_build,
+                        fastboot_userspace: false,
+                        xnuhost_running: !probe.xnuhost_pids.is_empty() || !probe.ikernel_pids.is_empty(),
                         xnuhost_pids: probe.xnuhost_pids,
+                        ikernel_pids: probe.ikernel_pids,
+                        ikernel_gpu_pids: probe.ikernel_gpu_pids,
                         has_oneos_app: probe.has_oneos_app,
                         has_oneios_root_sh: probe.has_oneios_root_sh,
                         root_status: probe.root_status,
@@ -493,8 +546,15 @@ pub fn scan_devices(paths: &RepoPaths) -> DeviceScanReport {
                         active_slot: String::new(),
                         treble_enabled: None,
                         treble_standalone: false,
+                        treble_engine: String::new(),
+                        dynamic_partitions: None,
+                        crypto_state: String::new(),
+                        staged_ikernel_build: String::new(),
+                        fastboot_userspace: false,
                         xnuhost_running: false,
                         xnuhost_pids: String::new(),
+                        ikernel_pids: String::new(),
+                        ikernel_gpu_pids: String::new(),
                         has_oneos_app: false,
                         has_oneios_root_sh: false,
                         root_status: format!("ADB state: {}", row.state),
@@ -517,22 +577,41 @@ pub fn scan_devices(paths: &RepoPaths) -> DeviceScanReport {
             report.fastboot_available = true;
             let stdout = String::from_utf8_lossy(&out.stdout);
             for row in parse_fastboot_devices(&stdout) {
+                let fb = probe_fastboot_device(&row.serial);
+                let active_slot = if fb.current_slot.is_empty() {
+                    "fastboot".to_string()
+                } else if fb.current_slot.starts_with('_') {
+                    fb.current_slot.clone()
+                } else {
+                    format!("_{}", fb.current_slot)
+                };
                 report.devices.push(ConnectedDevice {
                     serial: row.serial,
                     connection: ConnectionKind::Fastboot,
                     state: row.mode,
                     manufacturer: String::new(),
-                    model: "Fastboot Device".to_string(),
-                    codename: String::new(),
+                    model: if fb.is_userspace { "Fastbootd Device".to_string() } else { "Fastboot Device".to_string() },
+                    codename: fb.product,
                     soc: String::new(),
-                    active_slot: "fastboot".to_string(),
-                    treble_enabled: None,
+                    active_slot,
+                    treble_enabled: Some(true),
                     treble_standalone: false,
+                    treble_engine: String::new(),
+                    dynamic_partitions: fb.dynamic_partitions,
+                    crypto_state: String::new(),
+                    staged_ikernel_build: String::new(),
+                    fastboot_userspace: fb.is_userspace,
                     xnuhost_running: false,
                     xnuhost_pids: String::new(),
+                    ikernel_pids: String::new(),
+                    ikernel_gpu_pids: String::new(),
                     has_oneos_app: false,
                     has_oneios_root_sh: false,
-                    root_status: "Bootloader / Fastboot".to_string(),
+                    root_status: if fb.is_userspace {
+                        "Userspace fastbootd".to_string()
+                    } else {
+                        "Bootloader / Fastboot".to_string()
+                    },
                     platform: DevicePlatform::Fastboot,
                     phone_logs: Vec::new(),
                     phone_status_summary: String::new(),
@@ -548,6 +627,48 @@ pub fn scan_devices(paths: &RepoPaths) -> DeviceScanReport {
     report
 }
 
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct FastbootProbeInfo {
+    pub product: String,
+    pub current_slot: String,
+    pub is_userspace: bool,
+    pub dynamic_partitions: Option<bool>,
+}
+
+pub fn parse_fastboot_getvar(key: &str, stderr_and_stdout: &str) -> String {
+    let prefix = format!("{key}:");
+    for line in stderr_and_stdout.lines() {
+        let trimmed = line.trim().trim_start_matches("(bootloader)").trim();
+        if let Some(rest) = trimmed.strip_prefix(&prefix) {
+            return rest.trim().to_string();
+        }
+    }
+    String::new()
+}
+
+fn fastboot_getvar(serial: &str, key: &str) -> String {
+    match Command::new("fastboot").args(["-s", serial, "getvar", key]).output() {
+        Ok(out) => {
+            let mut combined = String::from_utf8_lossy(&out.stderr).into_owned();
+            combined.push('\n');
+            combined.push_str(&String::from_utf8_lossy(&out.stdout));
+            parse_fastboot_getvar(key, &combined)
+        }
+        Err(_) => String::new(),
+    }
+}
+
+fn probe_fastboot_device(serial: &str) -> FastbootProbeInfo {
+    let product = fastboot_getvar(serial, "product");
+    let current_slot = fastboot_getvar(serial, "current-slot");
+    let userspace = fastboot_getvar(serial, "is-userspace");
+    let super_name = fastboot_getvar(serial, "super-partition-name");
+    let is_userspace = userspace.eq_ignore_ascii_case("yes") || userspace.eq_ignore_ascii_case("true");
+    let dynamic_partitions =
+        ((!super_name.is_empty() && !super_name.eq_ignore_ascii_case("none")) || is_userspace).then_some(true);
+    FastbootProbeInfo { product, current_slot, is_userspace, dynamic_partitions }
+}
+
 fn probe_adb_device(serial: &str) -> AdbProbeInfo {
     let probe_cmd = concat!(
         "echo manufacturer=$(getprop ro.product.manufacturer); ",
@@ -559,8 +680,14 @@ fn probe_adb_device(serial: &str) -> AdbProbeInfo {
         "echo slot=$(getprop ro.boot.slot_suffix); ",
         "echo treble=$(getprop ro.treble.enabled); ",
         "echo treble_standalone=$(getprop ro.oneios.treble.standalone); ",
+        "echo treble_engine=$(getprop ro.oneios.treble.engine); ",
+        "echo dynamic_partitions=$(getprop ro.boot.dynamic_partitions); ",
+        "echo crypto_state=$(getprop ro.crypto.state); ",
+        "echo ikernel_build=$(sed -n 's/^os_build=//p' /data/local/tmp/oneios/ikernel-root/System/Library/Caches/idroid/identity 2>/dev/null | head -n 1 || true); ",
         "echo oneui=$(getprop ro.build.version.oneui); ",
         "echo xnuhost_pid=$(pidof xnuhost 2>/dev/null || true); ",
+        "echo ikernel_pid=$(pidof ikernel 2>/dev/null || true); ",
+        "echo ikernel_gpu_pid=$(pidof ikernel-gpuhost 2>/dev/null || true); ",
         "echo uid=$(id -u); ",
         "echo su=$(which su 2>/dev/null || true); ",
         "echo has_root_sh=$(if [ -f /data/local/tmp/oneios/bin/oneios_root.sh ]; then echo 1; else echo 0; fi); ",
