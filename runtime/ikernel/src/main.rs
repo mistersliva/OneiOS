@@ -76,7 +76,7 @@ mod wifi;
 /// namespace idroid { char g_exe_path[1024]; }
 pub static g_exe_path: global::Global<[u8; 1024]> = global::Global::new([0; 1024]);
 
-/// Records the active panel shape (including an optional "-notch" suffix) in `<parent-of-root>/display-mode`
+/// Records the active panel shape and artwork variant in `<parent-of-root>/display-mode`
 /// and drops MobileGestalt's screen-geometry caches whenever the shape changes (iDroid #3501).
 ///
 /// Leaves `Managed Preferences/mobile/com.apple.springboard.plist` untouched (Dynamic Island
@@ -92,7 +92,13 @@ pub(crate) fn sync_display_mode_cache(
     if width == 0 || height == 0 || scale == 0 {
         return false;
     }
-    let shape = if notch { "-notch" } else { "" };
+    let shape = if !notch {
+        ""
+    } else if iokit::compact_notch(width, height, scale) {
+        "-notch-2340"
+    } else {
+        "-notch"
+    };
     let mode = format!("{width}x{height}@{scale}{shape}\n");
     let marker_dir = match root.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
@@ -690,8 +696,9 @@ mod tests {
         let dir = TempDir::new("notch");
         let root = dir.path().join("rootfs");
         assert!(sync_display_mode_cache(&root, 720, 1560, 2, false));
+        std::fs::write(dir.path().join("display-mode"), "720x1560@2-notch\n").unwrap();
         assert!(sync_display_mode_cache(&root, 720, 1560, 2, true));
-        assert_eq!(std::fs::read_to_string(dir.path().join("display-mode")).unwrap(), "720x1560@2-notch\n");
+        assert_eq!(std::fs::read_to_string(dir.path().join("display-mode")).unwrap(), "720x1560@2-notch-2340\n");
         assert!(!sync_display_mode_cache(&root, 720, 1560, 2, true));
         assert!(sync_display_mode_cache(&root, 720, 1560, 2, false));
     }

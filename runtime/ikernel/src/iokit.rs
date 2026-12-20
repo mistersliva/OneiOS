@@ -1927,11 +1927,27 @@ pub fn set_phone_notch(enabled: bool) {
     PHONE_NOTCH.store(enabled, Ordering::Relaxed);
 }
 
-fn apply_panel_shape(product: &mut Value, notch: bool) {
+// UIKit chooses its screen shape from the artwork subtype. The mini has the
+// same 360x780 point grid as the 2x Mi A3. Keep V54 intact for other modes.
+pub fn compact_notch(width: u32, height: u32, scale: u32) -> bool {
+    (width, height, scale) == (720, 1560, 2)
+}
+
+fn apply_panel_shape(product: &mut Value, notch: bool, width: u32, height: u32, scale: u32) {
     // As in iDroid, MobileGestalt uses a nonzero island-notch-location
     // on /product. Keep the prepared V54 registry intact for rollback.
     if notch {
         del_prop(product, b"island-notch-location");
+        if compact_notch(width, height, scale) {
+            set_prop(product, b"artwork-scale-factor", vbytes(&scale.to_le_bytes()));
+            set_prop(product, b"artwork-device-subtype", vbytes(&2340u32.to_le_bytes()));
+            // iDroid's corner descriptor is a pixel radius and its backing scale.
+            let mut corner = [0u8; 8];
+            corner[..4].copy_from_slice(&75u32.to_le_bytes());
+            corner[4..].copy_from_slice(&scale.to_le_bytes());
+            set_prop(product, b"display-corner-radius", vbytes(&corner));
+            logf!("ikernel: display: 360x780 pt notch, artwork subtype 2340 at 2x, corner 75 px");
+        }
     }
 }
 
@@ -1969,7 +1985,7 @@ fn build_registry() {
     add_node(&root, -1);
     if PHONE_NOTCH.load(Ordering::Relaxed) {
         for node in building_nodes().iter_mut().filter(|n| n.name == b"product") {
-            apply_panel_shape(&mut node.props, true);
+            apply_panel_shape(&mut node.props, true, kPanelWidth(), kPanelHeight(), identity::display_scale());
         }
     }
     // MobileGestalt reads the backing scale from IODeviceTree:/chosen (fwprep/registry.go).
@@ -8755,11 +8771,23 @@ mod tests {
         let mut props = Value::default();
         set_prop(&mut props, b"island-notch-location", vbytes(&144u32.to_le_bytes()));
         set_prop(&mut props, b"artwork-device-subtype", vbytes(&2868u32.to_le_bytes()));
-        apply_panel_shape(&mut props, false);
+        apply_panel_shape(&mut props, false, 720, 1560, 2);
         assert_eq!(props.get(b"island-notch-location").unwrap().s, 144u32.to_le_bytes());
-        apply_panel_shape(&mut props, true);
+        assert_eq!(props.get(b"artwork-device-subtype").unwrap().s, 2868u32.to_le_bytes());
+        apply_panel_shape(&mut props, true, 1080, 2340, 3);
         assert!(props.get(b"island-notch-location").is_none());
         assert_eq!(props.get(b"artwork-device-subtype").unwrap().s, 2868u32.to_le_bytes());
+    }
+
+    #[test]
+    fn compact_notch_aligns_product_artwork_with_native_backing_scale() {
+        let mut props = Value::default();
+        set_prop(&mut props, b"artwork-scale-factor", vbytes(&3u32.to_le_bytes()));
+        set_prop(&mut props, b"artwork-device-subtype", vbytes(&2868u32.to_le_bytes()));
+        apply_panel_shape(&mut props, true, 720, 1560, 2);
+        assert_eq!(props.get(b"artwork-scale-factor").unwrap().s, 2u32.to_le_bytes());
+        assert_eq!(props.get(b"artwork-device-subtype").unwrap().s, 2340u32.to_le_bytes());
+        assert_eq!(props.get(b"display-corner-radius").unwrap().s, [75, 0, 0, 0, 2, 0, 0, 0]);
     }
 
     #[test]

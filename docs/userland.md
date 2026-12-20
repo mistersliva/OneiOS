@@ -1521,6 +1521,15 @@ The system Camera app still receives a processed still from the ISP and
 controls the encoded photo. This does not publish an Apple ProRAW format,
 implement an Apple sensor driver or enable Apple Neural Engine processing.
 
+### Native phone artwork
+
+The V54 firmware kit retains the original 3x product metadata on disk. In
+memory, the 720x1560 at 2x conventional-notch mode uses artwork subtype 2340
+and scale 2. The radius descriptor uses 75 pixels at scale 2. This keeps
+the native backing size and touch axes while supplying UIKit with a screen
+shape for the 360x780-point grid. The setting leaves the saved icon order
+and widget positions alone. See [the boot settings](booter.md).
+
 ### Native GPS daemon selection
 
 On the Mi A3 GSI with iOS 27.3 (`24C69`), the Android GNSS HAL lookup failed.

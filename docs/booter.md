@@ -2789,8 +2789,10 @@ Use the scanout and KMS measurements to check actual frame delivery. Higher
 refresh modes retain the previous APT timing.
 
 The Mi A3 profile defaults to a conventional notch. iKernel omits
-`island-notch-location` from the in-memory product node. A `-notch` suffix on
-the display marker refreshes the cached capability once per change.
+`island-notch-location` from the in-memory product node. For a 720x1560
+conventional notch at 2x, the product node also describes the 360x780-point
+artwork grid and a 75-pixel corner radius. The `-notch-2340` marker replaces
+`-notch` for this geometry and refreshes the cached traits once on upgrade.
 `ikernel-dynamic-island=1` keeps the firmware's original product traits.
 The Mi A3 Treble GSI selects `sysmem,noubwc` on staged Turnip. Use
 `ikernel-turnip-uncompressed=0` for the previous `nocb,sysmem` path.
