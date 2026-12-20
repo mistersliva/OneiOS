@@ -40,6 +40,9 @@ resources, zero Gunyah virtualization) over unmodified `/vendor` Treble HALs, re
   `oneios-tool phone gsi service start --turnip-sysmem-once` requests iDroid's
   `sysmem,noubwc` preset on a stopped Mi A3 iKernel GSI on B. Requires a matching
   runtime, staged Turnip and no explicit `TU_DEBUG`. Verify the GPU host log.
+  To measure automatic tile selection for a single launch under those same
+  conditions, use `oneios-tool phone gsi service start --turnip-auto-once`.
+  Expect `TU_DEBUG=noubwc`. The two one-shot options are mutually exclusive.
 - `oneios-tool phone -s SERIAL gsi recover --slot b [--pstore FILE]` waits once for root ADB
   and requests a service stop on the expected slot only. It requires an active OneiOS GSI service
   definition and checks its init rc entry if the standalone property is still missing at early boot.

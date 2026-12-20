@@ -1531,6 +1531,11 @@ and use `$T phone gsi service start --turnip-sysmem-once` on the stopped iKernel
 Confirm `TU_DEBUG=sysmem,noubwc` in the GPU log. An explicit `TU_DEBUG` takes precedence.
 The request expires on consumption or a Linux reboot and leaves boot retries unchanged.
 
+For one comparison with Turnip's automatic tile selection, use
+`$T phone gsi service start --turnip-auto-once` under the same conditions.
+Verify `TU_DEBUG=noubwc` in the log. Use only one preset per launch. A hardware
+reset can still trigger the bootloader's normal fallback to the other slot.
+
 For a reboot loop use `$T phone -s SERIAL gsi recover --slot b --pstore out/console.log`.
 The command waits once for the named root ADB device, or acts immediately if online.
 It checks the running slot and the `oneios_treble` service before requesting a stop.

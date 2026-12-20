@@ -130,6 +130,9 @@ pub enum Command {
         /// Request iDroid's uncompressed Turnip preset for one Mi A3 slot B start
         #[arg(long)]
         turnip_sysmem_once: bool,
+        /// Let uncompressed Turnip select tiles per pass for one Mi A3 slot B start
+        #[arg(long, conflicts_with = "turnip_sysmem_once")]
+        turnip_auto_once: bool,
     },
     /// Wait once for a named root ADB device and stop only its verified OneiOS GSI service
     Recover {
@@ -189,8 +192,8 @@ pub fn run(serial: Option<&str>, command: Command) -> Result<()> {
         Command::ExportImg { out, raw } => export_img(serial, &out, raw),
         Command::Stacks { host_pid } => stacks::run(serial, host_pid),
         Command::Recover { slot, pstore } => recovery::recover(serial, &slot, pstore.as_deref()),
-        Command::Service { action, turnip_sysmem_once } => {
-            let script = service_script(action, turnip_sysmem_once)?;
+        Command::Service { action, turnip_sysmem_once, turnip_auto_once } => {
+            let script = service_script(action, turnip_sysmem_once, turnip_auto_once)?;
             let adb = Adb::connect(serial)?;
             adb.need_root()?;
             print!("{}", adb.root_ok(&script, "controlling the flashed GSI service")?);
@@ -202,12 +205,15 @@ pub fn run(serial: Option<&str>, command: Command) -> Result<()> {
     }
 }
 
-fn service_script(action: StandaloneAction, once: bool) -> Result<String> {
-    if once && action != StandaloneAction::Start {
-        bail!("--turnip-sysmem-once requires service start");
+fn service_script(action: StandaloneAction, sysmem: bool, auto: bool) -> Result<String> {
+    if sysmem && auto {
+        bail!("select one Turnip preset per start");
+    }
+    if (sysmem || auto) && action != StandaloneAction::Start {
+        bail!("a one-shot Turnip preset requires service start");
     }
     let request = match action {
-        StandaloneAction::Start if once => {
+        StandaloneAction::Start if sysmem || auto => {
             r#"
 dir=/data/local/tmp/oneios/session
 if [ "$(getprop ro.boot.slot_suffix)" != _b ] ||
@@ -222,19 +228,23 @@ fi
 id=$(cat /proc/sys/kernel/random/boot_id)
 case "$id" in *[!0-9a-fA-F-]*) exit 1 ;; esac
 [ "${#id}" = 36 ] || exit 1
-flag=$dir/turnip-sysmem-$id
+[ ! -e "$dir/turnip-sysmem-$id" ] && [ ! -e "$dir/turnip-auto-$id" ] || exit 1
+flag=$dir/turnip-@MODE@-$id
 mkdir "$flag" || exit 1
 if ! setprop ctl.start oneios_treble; then
     rmdir "$flag"
     exit 1
 fi
-echo 'gsi: requested oneios_treble start with one-shot Turnip sysmem,noubwc'
+echo 'gsi: requested oneios_treble start with one-shot Turnip @PRESET@'
 "#
         }
         StandaloneAction::Start => "setprop ctl.start oneios_treble\necho 'gsi: requested oneios_treble start'",
         StandaloneAction::Stop => "setprop ctl.stop oneios_treble\necho 'gsi: requested oneios_treble stop'",
         StandaloneAction::Status => "",
     };
+    let request = request
+        .replace("@MODE@", if auto { "auto" } else { "sysmem" })
+        .replace("@PRESET@", if auto { "noubwc" } else { "sysmem,noubwc" });
     Ok(format!(
         r#"set -eu
 if [ "$(getprop ro.oneios.treble.standalone)" != 1 ]; then
@@ -1071,7 +1081,7 @@ setprop() { echo "write $*"; }
 "#;
             ProcessCommand::new("sh")
                 .env("GSI", prop)
-                .args(["-c", &format!("{shell}{}", service_script(action, false).unwrap())])
+                .args(["-c", &format!("{shell}{}", service_script(action, false, false).unwrap())])
                 .output()
                 .unwrap()
         };
@@ -1089,13 +1099,11 @@ setprop() { echo "write $*"; }
 
     #[test]
     fn turnip_once_requires_stopped_mi_a3_b_and_cleans_failed_requests() {
-        assert!(service_script(StandaloneAction::Stop, true).is_err());
-        assert!(service_script(StandaloneAction::Status, true).is_err());
+        assert!(service_script(StandaloneAction::Stop, true, false).is_err());
+        assert!(service_script(StandaloneAction::Status, false, true).is_err());
+        assert!(service_script(StandaloneAction::Start, true, true).is_err());
         let dir = std::env::temp_dir().join(format!("turnip-test-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
-        let script = service_script(StandaloneAction::Start, true)
-            .unwrap()
-            .replace("/data/local/tmp/oneios/session", "\"$SESSION\"");
         let shell = r#"
 getprop() {
     case "$1" in
@@ -1109,7 +1117,10 @@ getprop() {
 }
 setprop() { [ "$*" = 'ctl.start oneios_treble' ] && [ "$OK" = 1 ]; }
 "#;
-        let run = |slot: &str, svc: &str, ok: &str| {
+        let run = |slot: &str, svc: &str, ok: &str, auto: bool| {
+            let script = service_script(StandaloneAction::Start, !auto, auto)
+                .unwrap()
+                .replace("/data/local/tmp/oneios/session", "\"$SESSION\"");
             ProcessCommand::new("sh")
                 .env("SESSION", &dir)
                 .env("SLOT", slot)
@@ -1121,13 +1132,18 @@ setprop() { [ "$*" = 'ctl.start oneios_treble' ] && [ "$OK" = 1 ]; }
                 .status
                 .success()
         };
-        assert!(!run("_a", "stopped", "1"));
-        assert!(!run("_b", "running", "1"));
-        assert!(!run("_b", "stopped", "0"));
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
-        assert!(run("_b", "stopped", "1"));
-        assert!(!run("_b", "stopped", "1"));
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        for auto in [false, true] {
+            assert!(!run("_a", "stopped", "1", auto));
+            assert!(!run("_b", "running", "1", auto));
+            assert!(!run("_b", "stopped", "0", auto));
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+            assert!(run("_b", "stopped", "1", auto));
+            assert!(!run("_b", "stopped", "1", !auto));
+            let flag = fs::read_dir(&dir).unwrap().next().unwrap().unwrap();
+            let prefix = if auto { "turnip-auto-" } else { "turnip-sysmem-" };
+            assert!(flag.file_name().to_string_lossy().starts_with(prefix));
+            fs::remove_dir(flag.path()).unwrap();
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 

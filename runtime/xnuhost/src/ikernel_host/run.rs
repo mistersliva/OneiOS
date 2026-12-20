@@ -416,12 +416,20 @@ fn turnip_render_path(
     // An empty, boot-scoped directory is an atomic one-shot request. No
     // config or Android property is changed, even if a GPU reset follows.
     let id = boot_id.trim();
-    let once = !session.as_os_str().is_empty()
-        && id.len() == 36
-        && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
-        && std::fs::remove_dir(session.join(format!("turnip-sysmem-{id}"))).is_ok();
+    let valid =
+        !session.as_os_str().is_empty() && id.len() == 36 && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-');
+    let take = |mode: &str| valid && std::fs::remove_dir(session.join(format!("turnip-{mode}-{id}"))).is_ok();
+    let sysmem = take("sysmem");
+    let auto = take("auto");
     if custom_driver && profile == "xiaomi-mi-a3" && !env.iter().any(|v| v.starts_with("TU_DEBUG=")) {
-        env.push(if once || uncompressed { "TU_DEBUG=sysmem,noubwc" } else { "TU_DEBUG=nocb,sysmem" }.into());
+        // Consume both on a conflict and prefer the proven system-memory path.
+        let preset = match (sysmem, auto) {
+            (false, true) => "noubwc",
+            (true, _) => "sysmem,noubwc",
+            _ if uncompressed => "sysmem,noubwc",
+            _ => "nocb,sysmem",
+        };
+        env.push(format!("TU_DEBUG={preset}"));
     }
 }
 
@@ -907,6 +915,20 @@ mod tests {
         env.clear();
         turnip_render_path(&mut env, "xiaomi-mi-a3", true, &dir, id, false);
         assert_eq!(env, ["TU_DEBUG=nocb,sysmem"]);
+        let marker = dir.join(format!("turnip-auto-{id}"));
+        std::fs::create_dir(&marker).unwrap();
+        env.clear();
+        turnip_render_path(&mut env, "xiaomi-mi-a3", true, &dir, id, true);
+        assert_eq!(env, ["TU_DEBUG=noubwc"]);
+        assert!(!marker.exists());
+        env.clear();
+        turnip_render_path(&mut env, "xiaomi-mi-a3", true, &dir, id, true);
+        assert_eq!(env, ["TU_DEBUG=sysmem,noubwc"]);
+        std::fs::create_dir(&marker).unwrap();
+        std::fs::create_dir(dir.join(format!("turnip-sysmem-{id}"))).unwrap();
+        env.clear();
+        turnip_render_path(&mut env, "xiaomi-mi-a3", true, &dir, id, false);
+        assert_eq!(env, ["TU_DEBUG=sysmem,noubwc"]);
         std::fs::remove_dir(&dir).unwrap();
         let mut explicit = vec!["TU_DEBUG=nocb".to_owned()];
         turnip_render_path(&mut explicit, "xiaomi-mi-a3", true, &dir, id, true);

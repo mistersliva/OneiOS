@@ -2774,6 +2774,9 @@ in the same Linux boot can start the updated runtime. The guard never changes sl
 The optional `--turnip-sysmem-once` start creates an empty `session/turnip-sysmem-<boot-id>`
 directory. The GPU launcher removes it atomically before choosing the Mi A3 Turnip preset.
 Only the current Linux boot ID matches. An explicit driver environment still wins.
+The alternative `--turnip-auto-once` uses `session/turnip-auto-<boot-id>`
+to select uncompressed automatic tiling for one start. The GPU launcher
+consumes both markers on a conflict and keeps the system-memory preset.
 
 On the Mi A3's native 720x1560 mode at 2x, the supervisor passes both
 `--panel 720x1560@283` (measured physical density, overridable with `ikernel-ppi`)

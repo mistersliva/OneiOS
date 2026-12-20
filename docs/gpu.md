@@ -45,6 +45,12 @@ requests iDroid's `TU_DEBUG=sysmem,noubwc` preset. This prevents Turnip from cho
 UBWC for internal images and leaves Metal and Vulkan acceleration enabled. It also
 omits `nocb`, so this comparison cannot isolate compression as the cause of a reset.
 
+For a one-launch comparison, `phone gsi service start --turnip-auto-once`
+selects iDroid's `TU_DEBUG=noubwc` on the stopped Mi A3 GSI on B. The same
+Turnip driver can choose GMEM or system memory for each pass. This does not
+force tiling or change the persistent preset. Compare a sustained drag's
+guest SwapEnd gaps and KMS intervals with the same input and panel settings.
+
 **Astronomy.** The native GPU host translates AegirPoster's BGR10_XR_sRGB
 requests (555) to BGR10_XR (554) for texture descriptors, views and render
 attachments before Reims processes them. This keeps the packed XR layout
