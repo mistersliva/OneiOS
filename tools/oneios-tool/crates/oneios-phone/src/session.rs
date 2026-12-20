@@ -565,7 +565,7 @@ echo $D $(mx ABS_MT_POSITION_X) $(mx ABS_MT_POSITION_Y)\n";
 
 /// One `struct input_event` (arm64: a 16-byte timeval the kernel fills in, type, code, value) as mksh `print`
 /// octal escapes.
-fn event(out: &mut String, kind: u16, code: u16, value: i32) {
+pub(crate) fn event(out: &mut String, kind: u16, code: u16, value: i32) {
     let mut b = [0u8; 24];
     b[16..18].copy_from_slice(&kind.to_le_bytes());
     b[18..20].copy_from_slice(&code.to_le_bytes());

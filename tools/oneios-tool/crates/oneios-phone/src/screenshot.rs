@@ -14,7 +14,7 @@ const MAX_BYTES: u64 = 32 * 1024 * 1024;
 
 // The switch runs both engines with session-mode=takeover. Only --mode ikernel
 // mounts a directory as the guest root. A data.img can still exist from a prior boot.
-const SESSION: &str = r#"
+pub(crate) const SESSION: &str = r#"
 live() {
     marker="$s/session/xnuhost.pid"
     [ ! -L "$s" ] && [ ! -L "$s/session" ] && [ ! -L "$marker" ] && [ -f "$marker" ] || return 1

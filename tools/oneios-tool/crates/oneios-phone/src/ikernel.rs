@@ -21,7 +21,7 @@
 //! - `diff PROGRAM [ARGS]`: `run` with the reference, then with the port; their logs compared on this computer.
 //! - `status`: what is staged, the root, the running processes.
 //! - `island`: saved Island preferences and installed SHA-256. `update --ultra-island` replaces an existing dylib.
-//! - `bench --hz 120 --step 36`: drag with independent touch rate and distance per move.
+//! - `bench --hz 120 --step 36`: drag on the live runtime's touch axes. Use `--allow-treble` on a GSI.
 //! - `log`: the boot's (or a run's, or the root preparation's) log, through `phone log`'s reader.
 //!
 //! The rules (`adb.rs`'s and these): the phone is named (`--serial` or ANDROID_SERIAL; never the only one attached)
@@ -40,6 +40,7 @@ use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
 mod backup;
+mod bench_input;
 mod clockcheck;
 mod home;
 mod mercury_cache;
@@ -415,6 +416,9 @@ pub enum Command {
     /// Drive a true high-rate (default 120 Hz) continuous touch-drag benchmark on a live ikernel session with zero
     /// phone-side usleep forks, and report scanout FPS, delivery latency, KGSL clock, and temperatures
     Bench {
+        /// Permit a named Treble phone outside the Samsung model list. Still requires a live iKernel session.
+        #[arg(long)]
+        allow_treble: bool,
         /// Duration of the continuous oscillating drag in seconds (default 6)
         #[arg(long, default_value_t = 6)]
         seconds: u64,
@@ -1918,14 +1922,8 @@ pub fn diag(adb: &Adb, stacks: bool, save: Option<&Path>) -> Result<()> {
 }
 
 fn pack_evdev_octal(kind: u16, code: u16, value: i32) -> String {
-    let mut b = [0u8; 24];
-    b[16..18].copy_from_slice(&kind.to_le_bytes());
-    b[18..20].copy_from_slice(&code.to_le_bytes());
-    b[20..24].copy_from_slice(&value.to_le_bytes());
     let mut out = String::with_capacity(24 * 4);
-    for x in b {
-        out.push_str(&format!("\\0{x:o}"));
-    }
+    crate::session::event(&mut out, kind, code, value);
     out
 }
 
@@ -2103,9 +2101,9 @@ fn present_warnings(log: &str) -> usize {
     log.lines().filter(|line| present_warning(line)).collect::<std::collections::HashSet<_>>().len()
 }
 
-fn drag_move(x: &mut i32, delta: &mut i32) -> bool {
-    *x = (*x + *delta).clamp(600, 3500);
-    if *x == 600 || *x == 3500 {
+fn drag_move(x: &mut i32, delta: &mut i32, (left, right): (i32, i32)) -> bool {
+    *x = (*x + *delta).clamp(left, right);
+    if *x == left || *x == right {
         *delta = -*delta;
         return true;
     }
@@ -2126,23 +2124,15 @@ fn drag_rebase(late: std::time::Duration, interval: std::time::Duration) -> bool
 
 pub fn bench(adb: &Adb, seconds: u64, hz: u32, step: i32, save: Option<&Path>, unlock: bool) -> Result<()> {
     use std::io::Write;
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
     use std::time::{Duration, Instant};
 
     let seconds = seconds.clamp(1, 30);
     let hz = hz.clamp(10, 240);
-    let probe = adb.root_ok(
-        "for n in /sys/class/input/event*; do \
-           if grep -q 'sec_touchscreen' \"$n/device/name\" 2>/dev/null; then \
-             echo \"/dev/input/${n##*/}\"; break; \
-           fi; \
-         done\n",
-        "finding touchscreen evdev node",
-    )?;
-    let dev = probe.trim();
-    if !dev.starts_with("/dev/input/event") {
-        bail!("touchscreen evdev node not found (got {dev:?})");
-    }
+    let log_path = log::resolve_path(adb, "xnuhost")?;
+    let touch = bench_input::Touch::current(adb, &log_path)?;
+    let edges = (touch.x(600), touch.x(3500));
+    println!("bench: {touch:?}, drag x {}..{}, log {log_path}", edges.0, edges.1);
 
     let read_hw = || -> String {
         adb.root(
@@ -2159,9 +2149,10 @@ pub fn bench(adb: &Adb, seconds: u64, hz: u32, step: i32, save: Option<&Path>, u
     println!("before: {}", read_hw());
 
     // Stream pre-packed frames into a single mksh loop (zero phone-side forks: only builtin `read` + `print`).
-    let remote = format!("su -c 'exec 3>{dev} || exit 2; while IFS= read -r f; do print -nu3 \"$f\"; done; exec 3>&-'");
-    let mut child = Command::new("adb")
-        .args(["-s", &adb.serial, "shell", &remote])
+    let remote = adb.root_cmd(&touch.injector());
+    let mut child = adb
+        .adb()
+        .args(["shell", &remote])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::inherit())
@@ -2174,8 +2165,8 @@ pub fn bench(adb: &Adb, seconds: u64, hz: u32, step: i32, save: Option<&Path>, u
             "{}{}{}{}{}{}{}{}\n",
             pack_evdev_octal(3, 47, 0),
             pack_evdev_octal(3, 57, 4241),
-            pack_evdev_octal(3, 53, 2048),
-            pack_evdev_octal(3, 54, 4080),
+            pack_evdev_octal(3, 53, touch.x(2048)),
+            pack_evdev_octal(3, 54, touch.y(4080)),
             pack_evdev_octal(3, 48, 8),
             pack_evdev_octal(1, 330, 1),
             pack_evdev_octal(1, 325, 1),
@@ -2185,7 +2176,7 @@ pub fn bench(adb: &Adb, seconds: u64, hz: u32, step: i32, save: Option<&Path>, u
         stdin.flush()?;
         for step in 1..=20i32 {
             std::thread::sleep(Duration::from_millis(8));
-            let uy = 4080 - step * 180;
+            let uy = touch.y(4080 - step * 180);
             let mv = format!("{}{}\n", pack_evdev_octal(3, 54, uy), pack_evdev_octal(0, 0, 0));
             stdin.write_all(mv.as_bytes())?;
             stdin.flush()?;
@@ -2202,12 +2193,12 @@ pub fn bench(adb: &Adb, seconds: u64, hz: u32, step: i32, save: Option<&Path>, u
         std::thread::sleep(Duration::from_millis(900));
     }
 
-    let position = format!("stat -c \"%i %s\" {BENCH_LOG}");
+    let position = format!("stat -c \"%i %s\" {log_path}");
     let before = log_position(&adb.root_ok(&format!("{position}\n"), "reading benchmark boundary")?)?;
     let total_steps = (seconds as usize).saturating_mul(hz as usize);
     let interval = Duration::from_nanos(1_000_000_000 / u64::from(hz));
-    let y = 2048i32;
-    let mut x = 3400i32;
+    let y = touch.y(2048);
+    let mut x = touch.x(3400);
     let mut dir = -step;
     let mut reversals = 0;
     let mut rebases = 0;
@@ -2232,7 +2223,7 @@ pub fn bench(adb: &Adb, seconds: u64, hz: u32, step: i32, save: Option<&Path>, u
     let start = Instant::now();
     let mut target = start + interval;
     for _ in 0..total_steps {
-        if drag_move(&mut x, &mut dir) {
+        if drag_move(&mut x, &mut dir, edges) {
             reversals += 1;
         }
         let mv = format!("{}{}\n", pack_evdev_octal(3, 53, x), pack_evdev_octal(0, 0, 0));
@@ -2273,7 +2264,7 @@ pub fn bench(adb: &Adb, seconds: u64, hz: u32, step: i32, save: Option<&Path>, u
     );
     println!("host injector: step {step}, {reversals} reversals, {missed} missed slots, {rebases} rebases, max late {:.3} ms", max_late.as_secs_f64()*1000.0);
 
-    let snapshot = adb.exec_out(&adb.root_cmd(&format!("{position} && cat {BENCH_LOG}")))?.wait_with_output()?;
+    let snapshot = adb.exec_out(&adb.root_cmd(&format!("{position} && cat {log_path}")))?.wait_with_output()?;
     if !snapshot.status.success() {
         bail!("reading benchmark log failed with {}", snapshot.status);
     }
@@ -2391,8 +2382,12 @@ pub fn main(serial: Option<&str>, command: Command) -> Result<i32> {
     } else {
         None
     };
-    let allow_treble =
-        matches!(&command, Command::Stage { allow_treble: true, .. } | Command::PrepareV54 { allow_treble: true, .. });
+    let allow_treble = matches!(
+        &command,
+        Command::Stage { allow_treble: true, .. }
+            | Command::PrepareV54 { allow_treble: true, .. }
+            | Command::Bench { allow_treble: true, .. }
+    );
     let adb = connect_with_treble(serial, allow_treble)?;
     match command {
         Command::UpdateV54 { .. } => unreachable!("on-device update handled before connecting to adb"),
@@ -2479,7 +2474,7 @@ pub fn main(serial: Option<&str>, command: Command) -> Result<i32> {
         Command::Diag { stacks, save } => diag(&adb, stacks, save.as_deref()).map(|_| 0),
         Command::Transitions(opts) => transitions::run(&adb, opts).map(|_| 0),
         Command::TransitionEvidence { .. } => unreachable!(),
-        Command::Bench { seconds, hz, step, save, unlock } => {
+        Command::Bench { seconds, hz, step, save, unlock, .. } => {
             bench(&adb, seconds, hz, step, save.as_deref(), unlock).map(|_| 0)
         }
         Command::SyncV54 {
@@ -3635,7 +3630,7 @@ mod tests {
         for (step, first, traverse) in [(18, 156, 162), (36, 78, 81), (54, 52, 54), (2900, 1, 1)] {
             let (mut x, mut delta) = (3400, -step);
             for n in 1..=first + traverse {
-                assert_eq!(super::drag_move(&mut x, &mut delta), n == first || n == first + traverse);
+                assert_eq!(super::drag_move(&mut x, &mut delta, (600, 3500)), n == first || n == first + traverse);
                 if n == first {
                     assert_eq!((x, delta), (600, step));
                 }

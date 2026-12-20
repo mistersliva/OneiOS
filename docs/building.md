@@ -1666,8 +1666,17 @@ timestamp locates it in the log. Drops and release waits cover the same complete
 Use `oneios-tool phone ikernel bench --seconds 15 --hz 120 --step 18` and
 repeat with `--step 36` (default) and `--step 54` to vary reversal cadence
 at the same input rate. Each move advances 1–2900 raw horizontal touch
-units, clipping at 600 and 3500. After the initial leg from 3400, the
+units. On Samsung's 0–4095 axes the drag clips at 600 and 3500. After the initial leg from 3400, the
 three steps take 162, 81 and 54 moves per traversal respectively.
+
+On a flashed GSI with a live iKernel session, use a named device and opt in
+with `--allow-treble` or a model prefix such as `ONEIOS_IKERNEL_MODELS=Mi`.
+For the Mi A3's 0–720 X axis, try
+`oneios-tool phone -s SERIAL ikernel bench --allow-treble --seconds 15 --hz 120 --step 6 --save drag.log`.
+The benchmark checks the session PID, reads the chosen touch device and both ranges
+from the current runtime log and checks the device name against sysfs before opening it.
+It scales the start, reversal points and optional `--unlock` swipe to those axes.
+The requested input rate is independent of measured display FPS.
 
 The host injector reports reversals, worst write lateness and full input
 slots missed. Writes over half a period late reset the next deadline
