@@ -9,6 +9,8 @@
 //!
 //! This file has the question and the instructions; where the stubs go is the loader's (`patch_shared_cache_pacga`).
 
+use core::sync::atomic::{AtomicU64, Ordering};
+
 /// PACGA Xd, Xn, Xm|SP.
 pub fn is_pacga(insn: u32) -> bool {
     insn & 0xffe0fc00 == 0x9ac03000
@@ -21,6 +23,15 @@ pub fn udf_of(insn: u32) -> u32 {
 
 pub fn is_udf(insn: u32) -> bool {
     insn & 0xffff8000 == 0x8000
+}
+
+/// Decodes a SoftPacga `UDF` back to its A64 `PACGA Xd, Xn, Xm|SP` encoding; other words pass through.
+pub fn decode_soft_pacga(insn: u32) -> u32 {
+    if is_udf(insn) {
+        0x9ac03000 | (((insn >> 10) & 31) << 16) | (insn & 0x3ff)
+    } else {
+        insn
+    }
 }
 
 // SipHash's initial state words ("somepseudorandomlygeneratedbytes"), and the length word of a 16-byte message.
@@ -247,28 +258,81 @@ pub fn branch_to(from: u64, to: u64) -> Option<u32> {
     branch(0x14000000, from, to)
 }
 
+/// Decodes an A64 unconditional `B imm26` at `from` into its target address.
+pub fn decode_b(from: u64, insn: u32) -> Option<u64> {
+    if (insn & 0xfc00_0000) != 0x1400_0000 {
+        return None;
+    }
+    let imm26 = (((insn << 6) as i32) >> 6) as i64;
+    Some(from.wrapping_add((imm26 * 4) as u64))
+}
+
+/// One reserved stub region `[lo, hi)` with `used` bytes published (routine first, then stubs).
+pub struct Region {
+    pub lo: u64,
+    pub hi: u64,
+    pub used: AtomicU64,
+}
+
+impl Region {
+    pub const ZERO: Self = Self { lo: 0, hi: 0, used: AtomicU64::new(0) };
+
+    /// Returns the current `used` offset when this region has room for `bytes` more bytes within `[lo, hi)`.
+    pub fn has_room(&self, bytes: usize) -> Option<u64> {
+        let cap = self.hi.saturating_sub(self.lo);
+        let used = self.used.load(Ordering::Relaxed);
+        (used <= cap && cap - used >= bytes as u64).then_some(used)
+    }
+}
+
+/// True when `insn` at `site` is a `B` targeting a published stub in one of `regions`.
+pub fn is_stub_branch(site: u64, insn: u32, regions: &[Region]) -> bool {
+    let Some(target) = decode_b(site, insn) else {
+        return false;
+    };
+    if (target & 3) != 0 {
+        return false;
+    }
+    for r in regions {
+        let used = r.used.load(Ordering::Acquire);
+        let cap = r.hi.saturating_sub(r.lo);
+        let published = used.min(cap);
+        if target >= r.lo.saturating_add(ROUTINE_BYTES as u64) && target < r.lo.saturating_add(published) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Where a region's routine starts, after its data: where to read the key, and SipHash's constants.
 pub const ROUTINE_ENTRY: usize = 40;
 /// The routine's room, with some to spare.
 pub const ROUTINE_BYTES: usize = 640;
 pub const STUB_BYTES: usize = 72;
 
-/// The routine every stub of a region calls, for the key at `key`: x0 = pointer, x1 = modifier, the code in x0, and
-/// nothing else changed but x2 to x7. It reads the key each time, so that the key itself stays in ikernel's memory.
-pub fn emit_routine(key: u64) -> Vec<u8> {
-    let mut out: Vec<u8> = [key].iter().chain(&INIT).flat_map(|w| w.to_le_bytes()).collect();
-    // v0 to v3 in x2 to x5, the key in x6 and x7, the words in x0, x1 and x6.
-    let mut w: Vec<u32> = Vec::new();
-    let literal = |w: &mut Vec<u32>, t: u32, at: i64| {
-        let here = (ROUTINE_ENTRY + w.len() * 4) as i64;
-        w.push(ldr_literal(t, at - here));
-    };
-    literal(&mut w, 6, 0);
-    w.push(ldp(6, 7, 6, 0));
-    for i in 0..4 {
-        literal(&mut w, 2 + i, 8 + 8 * i64::from(i));
+/// Writes the region routine into `out` without heap allocation and returns the number of bytes written.
+pub fn emit_routine_into(out: &mut [u8; ROUTINE_BYTES], key: u64) -> usize {
+    let mut pos = 0usize;
+    for word in [key, INIT[0], INIT[1], INIT[2], INIT[3]] {
+        out[pos..pos + 8].copy_from_slice(&word.to_le_bytes());
+        pos += 8;
     }
-    w.extend([eor(2, 2, 6), eor(3, 3, 7), eor(4, 4, 6), eor(5, 5, 7)]);
+    debug_assert_eq!(pos, ROUTINE_ENTRY);
+    let push_w = |out: &mut [u8; ROUTINE_BYTES], pos: &mut usize, insn: u32| {
+        out[*pos..*pos + 4].copy_from_slice(&insn.to_le_bytes());
+        *pos += 4;
+    };
+    let literal = |pos: usize, t: u32, at: i64| ldr_literal(t, at - pos as i64);
+    let w0 = literal(pos, 6, 0);
+    push_w(out, &mut pos, w0);
+    push_w(out, &mut pos, ldp(6, 7, 6, 0));
+    for i in 0..4u32 {
+        let wi = literal(pos, 2 + i, 8 + 8 * i64::from(i));
+        push_w(out, &mut pos, wi);
+    }
+    for w in [eor(2, 2, 6), eor(3, 3, 7), eor(4, 4, 6), eor(5, 5, 7)] {
+        push_w(out, &mut pos, w);
+    }
     let round = [
         add(2, 2, 3),         // v0 += v1
         eor_ror(3, 2, 3, 51), // v1 = rotl(v1, 13) ^ v0
@@ -281,21 +345,36 @@ pub fn emit_routine(key: u64) -> Vec<u8> {
         eor_ror(3, 4, 3, 47), // v1 = rotl(v1, 17) ^ v2
         ror(4, 4, 32),        // v2 = rotl(v2, 32)
     ];
-    w.push(movz(6, (LENGTH >> 48) as u32, 3));
+    push_w(out, &mut pos, movz(6, (LENGTH >> 48) as u32, 3));
     for word in [0, 1, 6] {
-        w.push(eor(5, 5, word));
-        w.extend(round);
-        w.extend(round);
-        w.push(eor(2, 2, word));
+        push_w(out, &mut pos, eor(5, 5, word));
+        for w in round {
+            push_w(out, &mut pos, w);
+        }
+        for w in round {
+            push_w(out, &mut pos, w);
+        }
+        push_w(out, &mut pos, eor(2, 2, word));
     }
-    w.push(eor_imm(4, 4, IMM_FF));
+    push_w(out, &mut pos, eor_imm(4, 4, IMM_FF));
     for _ in 0..4 {
-        w.extend(round);
+        for w in round {
+            push_w(out, &mut pos, w);
+        }
     }
-    w.extend([eor(0, 2, 3), eor(0, 0, 4), eor(0, 0, 5), and_imm(0, 0, IMM_HIGH_32), RET]);
-    out.extend(w.iter().flat_map(|w| w.to_le_bytes()));
-    assert!(out.len() <= ROUTINE_BYTES);
-    out
+    for w in [eor(0, 2, 3), eor(0, 0, 4), eor(0, 0, 5), and_imm(0, 0, IMM_HIGH_32), RET] {
+        push_w(out, &mut pos, w);
+    }
+    debug_assert!(pos <= ROUTINE_BYTES);
+    pos
+}
+
+/// The routine every stub of a region calls, for the key at `key`: x0 = pointer, x1 = modifier, the code in x0, and
+/// nothing else changed but x2 to x7. It reads the key each time, so that the key itself stays in ikernel's memory.
+pub fn emit_routine(key: u64) -> Vec<u8> {
+    let mut buf = [0u8; ROUTINE_BYTES];
+    let len = emit_routine_into(&mut buf, key);
+    buf[..len].to_vec()
 }
 
 /// The stack a stub uses: the red zone, then the registers it saves.
@@ -310,26 +389,57 @@ fn saved_slot(reg: u32) -> Option<u32> {
     }
 }
 
+/// Writes the stub at `at` for `PACGA` `insn` at `site` into `out` without heap allocation, returning
+/// the number of 32-bit instruction words written (or `None` when a branch does not reach).
+pub fn emit_stub_into(out: &mut [u32; STUB_BYTES / 4], at: u64, routine: u64, site: u64, insn: u32) -> Option<usize> {
+    let (rd, rn, rm) = (insn & 31, insn >> 5 & 31, insn >> 16 & 31);
+    let mut len = 0usize;
+    let push = |out: &mut [u32; STUB_BYTES / 4], len: &mut usize, w: u32| {
+        out[*len] = w;
+        *len += 1;
+    };
+    for w in [
+        sub_imm(SP, SP, FRAME),
+        stp(0, 1, SP, 0),
+        stp(2, 3, SP, 16),
+        stp(4, 5, SP, 32),
+        stp(6, 7, SP, 48),
+        str_(LR, SP, 64),
+    ] {
+        push(out, &mut len, w);
+    }
+    // The operands as they were at the PACGA: Xn (zero where 31), Xm (the stack pointer where 31).
+    let operand = |to: u32, reg: u32| saved_slot(reg).map_or(mov(to, reg), |slot| ldr(to, SP, slot));
+    push(out, &mut len, if rn == 31 { movz(0, 0, 0) } else { operand(0, rn) });
+    push(out, &mut len, if rm == 31 { add_imm(1, SP, FRAME) } else { operand(1, rm) });
+    let call = branch(0x94000000, at + len as u64 * 4, routine)?;
+    push(out, &mut len, call);
+    // Xd goes where the restore below would put its old value back.
+    if rd != ZR {
+        push(out, &mut len, saved_slot(rd).map_or(mov(rd, 0), |slot| str_(0, SP, slot)));
+    }
+    for w in [
+        ldp(0, 1, SP, 0),
+        ldp(2, 3, SP, 16),
+        ldp(4, 5, SP, 32),
+        ldp(6, 7, SP, 48),
+        ldr(LR, SP, 64),
+        add_imm(SP, SP, FRAME),
+    ] {
+        push(out, &mut len, w);
+    }
+    let ret = branch_to(at + len as u64 * 4, site + 4)?;
+    push(out, &mut len, ret);
+    debug_assert!(len * 4 <= STUB_BYTES);
+    Some(len)
+}
+
 /// The stub at `at` for the PACGA `insn` at `site`: it changes Xd and no other register, flag or memory above the
 /// red zone, and goes on after the site. None where a branch does not reach.
 pub fn emit_stub(at: u64, routine: u64, site: u64, insn: u32) -> Option<Vec<u32>> {
-    let (rd, rn, rm) = (insn & 31, insn >> 5 & 31, insn >> 16 & 31);
-    let mut w = vec![sub_imm(SP, SP, FRAME)];
-    w.extend([stp(0, 1, SP, 0), stp(2, 3, SP, 16), stp(4, 5, SP, 32), stp(6, 7, SP, 48), str_(LR, SP, 64)]);
-    // The operands as they were at the PACGA: Xn (zero where 31), Xm (the stack pointer where 31).
-    let operand = |to: u32, reg: u32| saved_slot(reg).map_or(mov(to, reg), |slot| ldr(to, SP, slot));
-    w.push(if rn == 31 { movz(0, 0, 0) } else { operand(0, rn) });
-    w.push(if rm == 31 { add_imm(1, SP, FRAME) } else { operand(1, rm) });
-    w.push(branch(0x94000000, at + w.len() as u64 * 4, routine)?);
-    // Xd goes where the restore below would put its old value back.
-    if rd != ZR {
-        w.push(saved_slot(rd).map_or(mov(rd, 0), |slot| str_(0, SP, slot)));
-    }
-    w.extend([ldp(0, 1, SP, 0), ldp(2, 3, SP, 16), ldp(4, 5, SP, 32), ldp(6, 7, SP, 48), ldr(LR, SP, 64)]);
-    w.push(add_imm(SP, SP, FRAME));
-    w.push(branch_to(at + w.len() as u64 * 4, site + 4)?);
-    debug_assert!(w.len() * 4 <= STUB_BYTES);
-    Some(w)
+    let mut buf = [0u32; STUB_BYTES / 4];
+    let len = emit_stub_into(&mut buf, at, routine, site, insn)?;
+    Some(buf[..len].to_vec())
 }
 
 #[cfg(test)]
@@ -364,8 +474,31 @@ mod tests {
             assert!(is_pacga(pacga));
             assert_eq!(udf_of(pacga), udf);
             assert!(is_udf(udf) && !is_pacga(udf));
+            assert_eq!(decode_soft_pacga(udf), pacga);
+            assert_eq!(decode_soft_pacga(pacga), pacga);
         }
         assert!(!is_udf(0) && !is_pacga(RET));
+    }
+
+    #[test]
+    fn decode_b_and_stub_branch_recognition() {
+        let region =
+            Region { lo: REGION, hi: REGION + 0x80000, used: AtomicU64::new((ROUTINE_BYTES + STUB_BYTES) as u64) };
+        let stub_at = REGION + ROUTINE_BYTES as u64;
+        let b_in = branch_to(SITE, stub_at).unwrap();
+        assert_eq!(decode_b(SITE, b_in), Some(stub_at));
+        assert!(is_stub_branch(SITE, b_in, &[region]));
+
+        // Branch to routine header (below ROUTINE_BYTES) or past `used` is not a published stub.
+        let region =
+            Region { lo: REGION, hi: REGION + 0x80000, used: AtomicU64::new((ROUTINE_BYTES + STUB_BYTES) as u64) };
+        let b_routine = branch_to(SITE, REGION + ROUTINE_ENTRY as u64).unwrap();
+        let b_past = branch_to(SITE, REGION + (ROUTINE_BYTES + STUB_BYTES) as u64).unwrap();
+        assert!(!is_stub_branch(SITE, b_routine, &[region]));
+        let region =
+            Region { lo: REGION, hi: REGION + 0x80000, used: AtomicU64::new((ROUTINE_BYTES + STUB_BYTES) as u64) };
+        assert!(!is_stub_branch(SITE, b_past, &[region]));
+        assert_eq!(decode_b(SITE, RET), None);
     }
 
     /// FNV-1a, to compare with what upstream's emitter writes for the same arguments.

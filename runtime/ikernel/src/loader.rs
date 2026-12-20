@@ -6,7 +6,7 @@
 use core::ffi::{c_char, c_int, c_ulonglong, c_void, CStr};
 use core::mem::{offset_of, size_of};
 use core::ptr::{self, null_mut};
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use crate::global::{cbuf, copy_cstr, Global};
 use crate::signals::ThreadHost;
@@ -113,6 +113,14 @@ impl CacheMapping {
 const kMaxWrFiles: usize = 64;
 const kMaxWrMaps: usize = 256;
 const kMaxRoRanges: usize = 512;
+const kMaxExecMaps: usize = 128;
+const kMaxPacgaRegions: usize = 64;
+const kPacgaRegionBytes: u64 = 0x80000; // 512 KiB: ~7,400 stubs per pool
+const kCoreCrypto: &[u8] = b"/usr/lib/system/libcorecrypto.dylib";
+// Main stack reservation shared between standalone PACGA pool placement and build_stack.
+const kMainStackSize: u64 = 8 << 20;
+const kMainStackTop: u64 = 0x170000000;
+const kMainStackGuard: u64 = kMainStackTop - kMainStackSize - vm::kPage;
 
 #[derive(Clone, Copy)]
 struct WrMap {
@@ -155,6 +163,16 @@ static g_wr_maps: Global<[WrMap; kMaxWrMaps]> = Global::new([WrMap::ZERO; kMaxWr
 static g_nwr_maps: Global<usize> = Global::new(0);
 static g_ro_ranges: Global<[vm::Range; kMaxRoRanges]> = Global::new([vm::Range { lo: 0, hi: 0 }; kMaxRoRanges]);
 static g_nro_ranges: Global<usize> = Global::new(0);
+static g_exec_maps: Global<[vm::Range; kMaxExecMaps]> = Global::new([vm::Range { lo: 0, hi: 0 }; kMaxExecMaps]);
+static g_nexec_maps: AtomicUsize = AtomicUsize::new(0);
+static g_corecrypto_lo: AtomicU64 = AtomicU64::new(0);
+static g_corecrypto_hi: AtomicU64 = AtomicU64::new(0);
+static g_pacga_regions: Global<[pacga::Region; kMaxPacgaRegions]> =
+    Global::new([const { pacga::Region::ZERO }; kMaxPacgaRegions]);
+static g_npacga_regions: AtomicUsize = AtomicUsize::new(0);
+static g_cache_pacga_regions: AtomicUsize = AtomicUsize::new(0);
+static g_pacga_sites: AtomicU64 = AtomicU64::new(0);
+static g_pacga_lock: AtomicBool = AtomicBool::new(false);
 static g_cache_ready: Global<bool> = Global::new(false);
 static g_cache_overflow: Global<bool> = Global::new(false);
 
@@ -306,6 +324,14 @@ fn map_cache_file(host_path: &CStr, first: bool) {
         }
         vm::mark(cm.addr, cm.size, true);
         if (cm.init_prot & 6) == 4 {
+            let nexec = g_nexec_maps.load(Ordering::Relaxed);
+            if nexec < kMaxExecMaps {
+                // SAFETY: single-threaded cache setup populates g_exec_maps before publishing g_nexec_maps.
+                unsafe {
+                    (&mut *g_exec_maps.get())[nexec] = vm::Range { lo: cm.addr, hi: cm.addr + cm.size };
+                }
+                g_nexec_maps.store(nexec + 1, Ordering::Release);
+            }
             tsd::add_map(tsd::ExecMap {
                 lo: cm.addr,
                 hi: cm.addr + cm.size,
@@ -607,31 +633,40 @@ fn is_safe_svc_next(next: u32) -> bool {
         || (next & 0xFF00001F) == 0x54000002 // b.hs
 }
 
-// Finds a free guest range of `len` bytes in the shared region within ARM64 `b` range
-// (±120 MiB) of every address in [lo, hi).
-fn alloc_trampoline_near(lo: u64, hi: u64, len: u64) -> u64 {
+// Finds a free guest range of `len` bytes in `[min_addr, max_addr)` within ARM64 `b` range
+// (±120 MiB) of every address in `[lo, hi)`, skipping the main stack and heap reservations.
+// When `claim` is true, atomically marks the range used via `vm::claim_if_free`.
+fn alloc_region_near(lo: u64, hi: u64, len: u64, min_addr: u64, max_addr: u64, claim: bool) -> u64 {
     const kMaxSpan: u64 = 0x07800000; // 120 MiB (< 128 MiB B limit)
-    let mut up_start = vm::round_up(hi);
-    let up_end = lo.saturating_add(kMaxSpan);
-    if up_start < vm::kSharedRegionBase {
-        up_start = vm::kSharedRegionBase;
-    }
+    let overlaps_reserved = |a: u64, end: u64| {
+        (a < kMainStackTop && end > kMainStackGuard) || (a < vm::kHeapRangeHi && end > vm::kHeapRangeLo)
+    };
+    let try_take = |a: u64| {
+        let Some(end) = a.checked_add(len) else { return false };
+        if a < min_addr || end > max_addr || overlaps_reserved(a, end) {
+            return false;
+        }
+        if claim {
+            vm::claim_if_free(a, len)
+        } else {
+            vm::is_free(a, len)
+        }
+    };
+    let up_start = vm::round_up(hi).max(min_addr);
+    let up_end = lo.saturating_add(kMaxSpan).min(max_addr);
     let mut a = up_start;
-    while a.checked_add(len).is_some_and(|e| e <= up_end && e <= vm::kNestingStart) {
-        if vm::is_free(a, len) {
+    while a.checked_add(len).is_some_and(|e| e <= up_end) {
+        if try_take(a) {
             return a;
         }
         a += vm::kPage;
     }
-    let mut dn_end = if hi > kMaxSpan { hi - kMaxSpan } else { vm::kSharedRegionBase };
-    if dn_end < vm::kSharedRegionBase {
-        dn_end = vm::kSharedRegionBase;
-    }
-    let dn_start = vm::round_down(lo);
+    let dn_end = hi.saturating_sub(kMaxSpan).max(min_addr);
+    let dn_start = vm::round_down(lo).min(max_addr);
     if dn_start >= len.saturating_add(dn_end) {
         let mut a = dn_start - len;
         while a >= dn_end {
-            if vm::is_free(a, len) {
+            if try_take(a) {
                 return a;
             }
             if a < dn_end + vm::kPage {
@@ -641,6 +676,12 @@ fn alloc_trampoline_near(lo: u64, hi: u64, len: u64) -> u64 {
         }
     }
     0
+}
+
+// Finds a free guest range of `len` bytes in the shared region within ARM64 `b` range
+// (±120 MiB) of every address in [lo, hi).
+fn alloc_trampoline_near(lo: u64, hi: u64, len: u64) -> u64 {
+    alloc_region_near(lo, hi, len, vm::kSharedRegionBase, vm::kNestingStart, false)
 }
 
 // Builds a userspace fast-svc trampoline page at `tramp` (size `tramp_len`) for `sites`.
@@ -954,6 +995,7 @@ fn patch_shared_cache_pacga(images: &[(u64, &[u8])]) {
     if !pacga::needed(crate::isa_compat::lacks_pacga()) {
         return;
     }
+    crate::isa_compat::set_soft_pacga(true);
     let mut words: Vec<(u64, u32)> = Vec::new();
     let mut regions = 0usize;
     for &(address, _) in images.iter().filter(|(_, name)| kPacgaImages.contains(name)) {
@@ -979,6 +1021,286 @@ fn patch_shared_cache_pacga(images: &[(u64, &[u8])]) {
     let count = words.len();
     patch_pages_words(&mut words);
     ilog!(kLoad, "pacga: %zu sites in software, %zu stub regions", count, regions);
+}
+
+// The `__TEXT` segment of a named image in the shared cache (used to keep libcorecrypto untouched).
+fn image_text(images: &[(u64, &[u8])], target_name: &[u8]) -> vm::Range {
+    let Some(&(address, _)) = images.iter().find(|(_, name)| *name == target_name) else {
+        return vm::Range { lo: 0, hi: 0 };
+    };
+    // SAFETY: `address` points to a mapped Mach-O header in the shared cache.
+    let mh: [u32; 8] = unsafe { ptr::read_unaligned(address as *const [u32; 8]) };
+    if mh[0] != 0xFEEDFACF || mh[5] > (1u32 << 20) {
+        return vm::Range { lo: 0, hi: 0 };
+    }
+    // SAFETY: load commands follow the 32-byte mach_header_64 and are bounded by mh[5].
+    let cmds = unsafe { core::slice::from_raw_parts((address + 32) as *const u8, mh[5] as usize) };
+    let mut at: u32 = 0;
+    let mut k: u32 = 0;
+    while k < mh[4] && at + 8 <= mh[5] {
+        let cmd = rd_u32(&cmds[at as usize..]);
+        let len = rd_u32(&cmds[at as usize + 4..]);
+        if len < 8 || len > mh[5] - at {
+            break;
+        }
+        if cmd == 0x19 && len >= 72 && &cmds[at as usize + 8..at as usize + 15] == b"__TEXT\0" {
+            let vmaddr = rd_u64(&cmds[at as usize + 24..]);
+            let vmsize = rd_u64(&cmds[at as usize + 32..]);
+            return vm::Range { lo: vmaddr, hi: vmaddr.saturating_add(vmsize) };
+        }
+        at += len;
+        k += 1;
+    }
+    vm::Range { lo: 0, hi: 0 }
+}
+
+struct PacgaLockGuard;
+impl PacgaLockGuard {
+    fn try_lock() -> Option<Self> {
+        (!g_pacga_lock.swap(true, Ordering::Acquire)).then_some(Self)
+    }
+
+    fn lock() -> Self {
+        while g_pacga_lock.swap(true, Ordering::Acquire) {
+            core::hint::spin_loop();
+        }
+        Self
+    }
+}
+impl Drop for PacgaLockGuard {
+    fn drop(&mut self) {
+        g_pacga_lock.store(false, Ordering::Release);
+    }
+}
+
+#[inline]
+fn in_corecrypto(site: u64) -> bool {
+    let lo = g_corecrypto_lo.load(Ordering::Relaxed);
+    let hi = g_corecrypto_hi.load(Ordering::Relaxed);
+    lo < hi && site >= lo && site < hi
+}
+
+#[inline]
+fn in_shared_exec(site: u64) -> bool {
+    let n = g_nexec_maps.load(Ordering::Acquire);
+    // SAFETY: slots `[0..n)` are initialized before `g_nexec_maps` is Release-stored.
+    let maps = unsafe { &(&*g_exec_maps.get())[..n] };
+    maps.iter().any(|r| site >= r.lo && site.saturating_add(4) <= r.hi)
+}
+
+/// Maps and initializes a 512 KiB PACGA stub pool at `lo` (already claimed in `vm`).
+/// Caller holds `g_pacga_lock` or runs single-threaded during `map_shared_cache`.
+fn reserve_pacga_region_at_claimed(lo: u64, keep: bool) -> Option<usize> {
+    let idx = g_npacga_regions.load(Ordering::Relaxed);
+    if idx >= kMaxPacgaRegions {
+        vm::mark(lo, kPacgaRegionBytes, false);
+        return None;
+    }
+    if keep && unsafe { *g_nro_ranges.get() } >= kMaxRoRanges {
+        vm::mark(lo, kPacgaRegionBytes, false);
+        return None;
+    }
+    // SAFETY: `lo..lo+kPacgaRegionBytes` was atomically claimed via `vm::claim_if_free`.
+    unsafe {
+        let mem = libc::mmap(
+            lo as *mut c_void,
+            kPacgaRegionBytes as usize,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED,
+            -1,
+            0,
+        );
+        if mem == libc::MAP_FAILED {
+            vm::mark(lo, kPacgaRegionBytes, false);
+            return None;
+        }
+        let mut routine = [0u8; pacga::ROUTINE_BYTES];
+        let used = pacga::emit_routine_into(&mut routine, crate::isa_compat::generic_key_address());
+        ptr::copy_nonoverlapping(routine.as_ptr(), mem.cast::<u8>(), used);
+        clear_cache(lo, lo + used as u64);
+        if libc::mprotect(mem, kPacgaRegionBytes as usize, libc::PROT_READ | libc::PROT_EXEC) != 0 {
+            libc::munmap(mem, kPacgaRegionBytes as usize);
+            vm::mark(lo, kPacgaRegionBytes, false);
+            return None;
+        }
+        if keep {
+            keep_with_cache(lo, kPacgaRegionBytes);
+        }
+        let r = &mut (&mut *g_pacga_regions.get())[idx];
+        r.lo = lo;
+        r.hi = lo + kPacgaRegionBytes;
+        r.used.store(pacga::ROUTINE_BYTES as u64, Ordering::Release);
+    }
+    g_npacga_regions.store(idx + 1, Ordering::Release);
+    Some(idx)
+}
+
+/// Reserves a 512 KiB stub pool beside each shared-cache exec mapping so any trapping `PACGA`
+/// anywhere in the shared cache (including frameworks outside `kPacgaImages`) can be patched on
+/// first trap without taking another `SIGILL`. Kept across `exec()` with the shared cache.
+fn reserve_pacga_regions() {
+    g_npacga_regions.store(0, Ordering::Release);
+    g_cache_pacga_regions.store(0, Ordering::Release);
+    g_pacga_sites.store(0, Ordering::Relaxed);
+    if !crate::isa_compat::pacga_stubs() {
+        return;
+    }
+    let nexec = g_nexec_maps.load(Ordering::Acquire);
+    // SAFETY: single-threaded cache setup reads `g_exec_maps[..nexec]`.
+    let maps = unsafe { &(&*g_exec_maps.get())[..nexec] };
+    for map in maps {
+        if g_npacga_regions.load(Ordering::Relaxed) >= kMaxPacgaRegions {
+            break;
+        }
+        let ideal = vm::round_up(map.hi);
+        let lo = if ideal >= vm::kSharedRegionBase
+            && ideal.checked_add(kPacgaRegionBytes).is_some_and(|e| e <= vm::kNestingStart)
+            && vm::claim_if_free(ideal, kPacgaRegionBytes)
+        {
+            ideal
+        } else {
+            alloc_region_near(map.lo, map.hi, kPacgaRegionBytes, vm::kSharedRegionBase, vm::kNestingStart, true)
+        };
+        if lo != 0 {
+            let _ = reserve_pacga_region_at_claimed(lo, true);
+        }
+    }
+    let count = g_npacga_regions.load(Ordering::Relaxed);
+    g_cache_pacga_regions.store(count, Ordering::Release);
+    ilog!(kLoad, "pacga: %zu stub regions beside %zu code mappings", count, nexec);
+}
+
+/// Ensures a PACGA stub pool exists within ±128 MiB of `[lo, hi)` (for standalone executables and
+/// dynamically loaded Mach-O binaries). Caller holds `g_pacga_lock`.
+fn ensure_standalone_pacga_region_locked(lo: u64, hi: u64) -> Option<usize> {
+    let n = g_npacga_regions.load(Ordering::Acquire);
+    let last = hi.saturating_sub(4).max(lo);
+    // SAFETY: slots `[0..n)` are initialized and caller holds `g_pacga_lock`.
+    let regions = unsafe { &(&*g_pacga_regions.get())[..n] };
+    for (idx, r) in regions.iter().enumerate() {
+        if let Some(used) = r.has_room(pacga::STUB_BYTES) {
+            let at = r.lo + used;
+            if pacga::branch_to(lo, at).is_some() && pacga::branch_to(last, at).is_some() {
+                return Some(idx);
+            }
+        }
+    }
+    if n >= kMaxPacgaRegions {
+        return None;
+    }
+    let addr = alloc_region_near(lo, hi, kPacgaRegionBytes, vm::kGuestLo, vm::kNestingStart, true);
+    if addr == 0 {
+        return None;
+    }
+    reserve_pacga_region_at_claimed(addr, false)
+}
+
+/// Computes the stub bytes and `B` replacement word for `stub_insn` at `site` using `r`.
+fn prepare_pacga_stub(
+    r: &pacga::Region,
+    site: u64,
+    stub_insn: u32,
+) -> Option<(u64, u64, [u32; pacga::STUB_BYTES / 4], usize, u32)> {
+    let used = r.has_room(pacga::STUB_BYTES)?;
+    let at = r.lo + used;
+    let mut stub = [0u32; pacga::STUB_BYTES / 4];
+    let words = pacga::emit_stub_into(&mut stub, at, r.lo + pacga::ROUTINE_ENTRY as u64, site, stub_insn)?;
+    let bytes = words * 4;
+    r.has_room(bytes)?;
+    let branch = pacga::branch_to(site, at)?;
+    Some((used, at, stub, bytes, branch))
+}
+
+fn emit_and_install_pacga(r: &pacga::Region, site: u64, stub_insn: u32) -> bool {
+    let Some((used, at, stub, bytes, branch)) = prepare_pacga_stub(r, site, stub_insn) else {
+        return false;
+    };
+    // Write the stub first, then Release-publish `used`, then write the branch at `site`: any
+    // thread observing `branch` at `site` is guaranteed to see the stub in `[lo + ROUTINE_BYTES, lo + used)`.
+    if !vm::write_code(at, stub.as_ptr().cast(), bytes) {
+        return false;
+    }
+    r.used.store(used + bytes as u64, Ordering::Release);
+    if !vm::write_code(site, (&raw const branch).cast(), 4) {
+        return false;
+    }
+    let sites = g_pacga_sites.fetch_add(1, Ordering::Relaxed) + 1;
+    ilog!(
+        kLoad,
+        "pacga: %#llx -> stub %#llx (%llu sites)",
+        site as c_ulonglong,
+        at as c_ulonglong,
+        sites as c_ulonglong
+    );
+    true
+}
+
+/// Patches a trapping `PACGA` (or SoftPacga `UDF`) at `site` to a `B` into a reserved stub pool.
+/// Returns `true` when `site` was rewritten to a stub branch.
+pub fn patch_pacga(site: u64, insn: u32) -> bool {
+    if (site & 3) != 0 || in_corecrypto(site) {
+        return false;
+    }
+    let stub_insn = pacga::decode_soft_pacga(insn);
+    if !pacga::is_pacga(stub_insn) {
+        return false;
+    }
+    // A thread that finds another patching skips patching and returns; a later trap can patch it.
+    let Some(_guard) = PacgaLockGuard::try_lock() else {
+        return false;
+    };
+    let in_shared = in_shared_exec(site);
+    let in_standalone = !in_shared && crate::isa_compat::is_tracked_code(site);
+    if !in_shared && !in_standalone {
+        return false;
+    }
+    // Another thread may have already rewritten `site` since this thread trapped.
+    // SAFETY: `site` is an aligned address in a mapped guest executable region.
+    if unsafe { (site as *const u32).read_unaligned() } != insn {
+        return false;
+    }
+    let n = g_npacga_regions.load(Ordering::Acquire);
+    // SAFETY: slots `[0..n)` are initialized and `g_pacga_lock` serializes writes.
+    let regions = unsafe { &(&*g_pacga_regions.get())[..n] };
+    for r in regions {
+        if emit_and_install_pacga(r, site, stub_insn) {
+            return true;
+        }
+    }
+    if in_standalone {
+        if let Some(idx) = ensure_standalone_pacga_region_locked(site, site.saturating_add(4)) {
+            // SAFETY: `idx` was just initialized above while holding `g_pacga_lock`.
+            let r = unsafe { &(&*g_pacga_regions.get())[idx] };
+            return emit_and_install_pacga(r, site, stub_insn);
+        }
+    }
+    false
+}
+
+/// True when `insn` at `site` is a `B` targeting a published PACGA stub in one of the reserved pools.
+pub fn is_pacga_branch(site: u64, insn: u32) -> bool {
+    let n = g_npacga_regions.load(Ordering::Acquire);
+    if n == 0 || in_corecrypto(site) {
+        return false;
+    }
+    // SAFETY: slots `[0..n)` are initialized before `g_npacga_regions` is Release-stored.
+    let regions = unsafe { &(&*g_pacga_regions.get())[..n] };
+    if !pacga::is_stub_branch(site, insn, regions) {
+        return false;
+    }
+    in_shared_exec(site) || crate::isa_compat::is_tracked_code(site)
+}
+
+/// Clears the PACGA spinlock in a forked child (a sibling thread in the parent may have held it).
+pub fn reset_pacga_after_fork() {
+    g_pacga_lock.store(false, Ordering::Relaxed);
+}
+
+/// Drops standalone-process PACGA stub pools on `exec()`, keeping shared-cache pools intact.
+pub fn forget_standalone_pacga() {
+    g_pacga_lock.store(false, Ordering::Relaxed);
+    let keep = g_cache_pacga_regions.load(Ordering::Acquire);
+    g_npacga_regions.store(keep, Ordering::Release);
 }
 
 // ---- known files (fsgetpath) ---------------------------------------------------------------------------------------
@@ -1092,6 +1414,12 @@ pub fn map_shared_cache(guest_dir: &CStr) {
         *g_cache_overflow.get() = false;
         copy_cstr(&mut *g_cache_dir.get(), guest_dir.to_bytes());
     }
+    g_nexec_maps.store(0, Ordering::Release);
+    g_corecrypto_lo.store(0, Ordering::Relaxed);
+    g_corecrypto_hi.store(0, Ordering::Relaxed);
+    g_npacga_regions.store(0, Ordering::Release);
+    g_cache_pacga_regions.store(0, Ordering::Release);
+    g_pacga_sites.store(0, Ordering::Relaxed);
     tsd::forget_maps();
     let Some(dir) = CacheDir::resolve(guest_dir) else {
         fatal!("cache dir %s", guest_dir.as_ptr());
@@ -1150,6 +1478,20 @@ pub fn map_shared_cache(guest_dir: &CStr) {
     patch_shared_cache_pacga(&images);
     tsd::patch_shared_cache(&images);
     make_dynamic_region(guest_dir);
+    {
+        let mut soft_stamp = [0u8; path::kMax];
+        if path::resolve(c"/System/Library/Caches/idroid/soft-pacga.version", true, &mut soft_stamp, None, None) == 0
+            // SAFETY: soft_stamp is NUL-terminated by path::resolve.
+            && unsafe { libc::access(soft_stamp.as_ptr().cast(), libc::R_OK) } == 0
+        {
+            crate::isa_compat::set_soft_pacga(true);
+        }
+    }
+    // corecrypto's FIPS self-test hashes its own __TEXT (tools/fwprep/cache.go: codeKeep).
+    let corecrypto = image_text(&images, kCoreCrypto);
+    g_corecrypto_lo.store(corecrypto.lo, Ordering::Relaxed);
+    g_corecrypto_hi.store(corecrypto.hi, Ordering::Relaxed);
+    reserve_pacga_regions();
     // SAFETY: single-threaded cache finalization sorts and merges RO ranges.
     let (cache, nro, nwr_maps, nwr_files) = unsafe {
         let cache = *g_cache.get();
@@ -1218,6 +1560,8 @@ pub fn map_shared_cache(guest_dir: &CStr) {
 /// remaps the writable subcache data segments; otherwise performs a full vm::reset +
 /// map_shared_cache.
 pub fn reset_and_map_shared_cache(guest_dir: &CStr) {
+    // One thread now: a lock another thread held at fork is no one's.
+    g_pacga_lock.store(false, Ordering::Relaxed);
     // SAFETY: single-threaded exec path reads cache reuse metadata.
     let can_reuse = unsafe { *g_cache_ready.get() && !vm::ro_cache_dirty() && guest_dir == cbuf(&*g_cache_dir.get()) };
     if can_reuse {
@@ -1556,6 +1900,10 @@ fn map_macho(guest_path: &CStr, filetype: u32, out: &mut Image) -> c_int {
                             crate::isa_compat::note_image(vmaddr, note_len);
                         }
                     }
+                    if (initprot & 4) != 0 && crate::isa_compat::pacga_stubs() {
+                        let _guard = PacgaLockGuard::lock();
+                        let _ = ensure_standalone_pacga_region_locked(vmaddr, vmaddr.saturating_add(vmsize));
+                    }
                 }
                 if vmsize > mapped {
                     // SAFETY: maps zero-fill tail of the segment within the verified guest range.
@@ -1690,18 +2038,16 @@ pub fn build_stack(
     main_thread_port: u32,
 ) -> u64 {
     // iOS: a 1 MiB main stack just below the shared region's neighbourhood; we take 8 MiB.
-    const kSize: u64 = 8 << 20;
-    const kTop: u64 = 0x170000000;
-    let lo = kTop - kSize;
-    if !vm::is_free(lo - vm::kPage, kSize + vm::kPage) {
+    let lo = kMainStackTop - kMainStackSize;
+    if !vm::is_free(kMainStackGuard, kMainStackSize + vm::kPage) {
         fatal!("stack range taken");
     }
-    vm::mark(lo - vm::kPage, kSize + vm::kPage, true); // guard page stays PROT_NONE
-                                                       // SAFETY: maps the reserved guest stack range.
+    vm::mark(kMainStackGuard, kMainStackSize + vm::kPage, true); // guard page stays PROT_NONE
+                                                                 // SAFETY: maps the reserved guest stack range.
     let mapped = unsafe {
         libc::mmap(
             lo as *mut c_void,
-            kSize as usize,
+            kMainStackSize as usize,
             libc::PROT_READ | libc::PROT_WRITE,
             libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED,
             -1,
@@ -1712,7 +2058,7 @@ pub fn build_stack(
         fatal!("stack: %s", errstr());
     }
     *stack_lo = lo;
-    *stack_hi = kTop;
+    *stack_hi = kMainStackTop;
 
     // SAFETY: fills random entropy, formats apple[] strings, and writes KernelArgs into the mapped stack.
     unsafe {
@@ -1734,8 +2080,8 @@ pub fn build_stack(
             apple[napple].as_mut_ptr().cast(),
             160,
             c"main_stack=0x%llx,0x%llx,0x%llx,0x%llx".as_ptr(),
-            kTop as c_ulonglong,
-            kSize as c_ulonglong,
+            kMainStackTop as c_ulonglong,
+            kMainStackSize as c_ulonglong,
             lo as c_ulonglong,
             0u64 as c_ulonglong,
         );
@@ -1797,7 +2143,7 @@ pub fn build_stack(
         let argv = strings(argv, argc.max(0) as usize);
         let envp = strings(envp, if envp.is_null() { 0 } else { usize::MAX });
         let apple = apple[..napple].iter().map(|s| cbuf(s)).collect::<Vec<_>>();
-        layout_stack_args(lo, kTop, exe.mh, cbuf(&exec_apple), &argv, &envp, &apple)
+        layout_stack_args(lo, kMainStackTop, exe.mh, cbuf(&exec_apple), &argv, &envp, &apple)
             .unwrap_or_else(|| fatal!("the arguments do not fit on the stack"))
     }
 }
@@ -1931,5 +2277,111 @@ mod tests {
         register_file(0x1_0000_0001, 42, c"/usr/lib/dyld");
         assert_eq!(known_path(0x0000_0001, 42), Some(c"/usr/lib/dyld"));
         assert_eq!(known_path(0x0000_0001, 43), None);
+    }
+
+    #[test]
+    fn on_demand_pacga_stub_preparation_and_range_limits() {
+        let region =
+            pacga::Region { lo: 0x1_8400_0000, hi: 0x1_8408_0000, used: AtomicU64::new(pacga::ROUTINE_BYTES as u64) };
+        let site = 0x1_8000_1000u64;
+        let pacga_insn = 0x9ac2_3020u32; // pacga x0, x1, x2
+        let (used, at, stub, bytes, branch) = prepare_pacga_stub(&region, site, pacga_insn).unwrap();
+        assert_eq!(used, pacga::ROUTINE_BYTES as u64);
+        assert_eq!(at, region.lo + pacga::ROUTINE_BYTES as u64);
+        assert_eq!(branch, pacga::branch_to(site, at).unwrap());
+        assert_eq!(pacga::decode_b(site, branch), Some(at));
+        assert_eq!(
+            &stub[..bytes / 4],
+            &pacga::emit_stub(at, region.lo + pacga::ROUTINE_ENTRY as u64, site, pacga_insn).unwrap()[..]
+        );
+
+        // Out of ±128 MiB branch range must return None.
+        assert!(prepare_pacga_stub(&region, region.lo + (1u64 << 28), pacga_insn).is_none());
+
+        // Pool without enough room for a stub must return None.
+        let full = pacga::Region {
+            lo: region.lo,
+            hi: region.lo + pacga::ROUTINE_BYTES as u64 + 16,
+            used: AtomicU64::new(pacga::ROUTINE_BYTES as u64),
+        };
+        assert!(prepare_pacga_stub(&full, site, pacga_insn).is_none());
+    }
+
+    #[test]
+    fn on_demand_patch_pacga_and_is_pacga_branch() {
+        // Allocate two adjacent guest pages inside the guest range: one as an executable code
+        // page and one as a reserved PACGA stub pool within ±128 MiB of it.
+        let code_page = vm::test_guest_page();
+        let pool_page = vm::test_guest_page();
+        let pacga_insn = 0x9ac2_3020u32; // pacga x0, x1, x2
+        let udf_insn = pacga::udf_of(0x9ad1_33fe); // SoftPacga UDF for pacga x30, x31, x17
+        let site0 = code_page + 0x10;
+        let site1 = code_page + 0x20;
+        let site_cc = code_page + 0x100;
+        // SAFETY: `code_page` and `pool_page` are freshly mapped RW guest pages from `vm::test_guest_page`.
+        unsafe {
+            *(site0 as *mut u32) = pacga_insn;
+            *(site1 as *mut u32) = udf_insn;
+            *(site_cc as *mut u32) = pacga_insn;
+            let mut routine = [0u8; pacga::ROUTINE_BYTES];
+            let rlen = pacga::emit_routine_into(&mut routine, crate::isa_compat::generic_key_address());
+            ptr::copy_nonoverlapping(routine.as_ptr(), pool_page as *mut u8, rlen);
+            assert_eq!(
+                libc::mprotect(code_page as *mut c_void, vm::kPage as usize, libc::PROT_READ | libc::PROT_EXEC),
+                0
+            );
+            assert_eq!(
+                libc::mprotect(pool_page as *mut c_void, vm::kPage as usize, libc::PROT_READ | libc::PROT_EXEC),
+                0
+            );
+            (&mut *g_exec_maps.get())[0] = vm::Range { lo: code_page, hi: code_page + vm::kPage };
+            let r = &mut (&mut *g_pacga_regions.get())[0];
+            r.lo = pool_page;
+            r.hi = pool_page + vm::kPage;
+            r.used.store(pacga::ROUTINE_BYTES as u64, Ordering::Release);
+        }
+        g_nexec_maps.store(1, Ordering::Release);
+        g_npacga_regions.store(1, Ordering::Release);
+        g_cache_pacga_regions.store(1, Ordering::Release);
+        g_corecrypto_lo.store(site_cc, Ordering::Relaxed);
+        g_corecrypto_hi.store(site_cc + 0x100, Ordering::Relaxed);
+        g_pacga_lock.store(false, Ordering::Relaxed);
+
+        // Before patching, the original instructions are not stub branches.
+        assert!(!is_pacga_branch(site0, pacga_insn));
+        assert!(!is_pacga_branch(site1, udf_insn));
+
+        // Patch a raw PACGA site on demand and verify `is_pacga_branch` recognizes the installed `B`.
+        assert!(patch_pacga(site0, pacga_insn));
+        let patched0 = unsafe { *(site0 as *const u32) };
+        let expected_stub0 = pool_page + pacga::ROUTINE_BYTES as u64;
+        assert_eq!(pacga::decode_b(site0, patched0), Some(expected_stub0));
+        assert!(is_pacga_branch(site0, patched0));
+        // A racing thread trying to patch the already-patched site with the old insn is a safe no-op.
+        assert!(!patch_pacga(site0, pacga_insn));
+
+        // Patch a SoftPacga UDF site on demand as well.
+        assert!(patch_pacga(site1, udf_insn));
+        let patched1 = unsafe { *(site1 as *const u32) };
+        let stub1 = pacga::decode_b(site1, patched1).unwrap();
+        assert!(stub1 > expected_stub0 && stub1 < pool_page + vm::kPage);
+        assert!(is_pacga_branch(site1, patched1));
+
+        // CoreCrypto sites are never patched and never treated as stub branches.
+        assert!(!patch_pacga(site_cc, pacga_insn));
+        assert_eq!(unsafe { *(site_cc as *const u32) }, pacga_insn);
+        assert!(!is_pacga_branch(site_cc, pacga::branch_to(site_cc, expected_stub0).unwrap()));
+
+        // Standalone region count is dropped by `forget_standalone_pacga`, keeping shared-cache pools.
+        g_npacga_regions.store(2, Ordering::Release);
+        forget_standalone_pacga();
+        assert_eq!(g_npacga_regions.load(Ordering::Acquire), 1);
+
+        // Restore globals cleanly.
+        g_npacga_regions.store(0, Ordering::Release);
+        g_cache_pacga_regions.store(0, Ordering::Release);
+        g_nexec_maps.store(0, Ordering::Release);
+        g_corecrypto_lo.store(0, Ordering::Relaxed);
+        g_corecrypto_hi.store(0, Ordering::Relaxed);
     }
 }

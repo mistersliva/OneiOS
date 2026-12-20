@@ -34,6 +34,11 @@ const fn branch(from: u64, to: u64) -> u32 {
     0x1400_0000 | (((to.wrapping_sub(from)) >> 2) as u32 & 0x03ff_ffff)
 }
 
+// cbz64 is `cbz xN, to` at from (to within ±1 MiB).
+const fn cbz64(from: u64, n: u32, to: u64) -> u32 {
+    0xb400_0000 | ((((to.wrapping_sub(from)) >> 2) as u32 & 0x7ffff) << 5) | (n & 0x1f)
+}
+
 // QuartzCore CPU fallback for watchOS 27.2 (24S118, Watch7,1). The words this
 // list replaces are kept beside the cache (RESTORE_FILE), and ikernel puts them back at load
 // where the GPU's host runs.
@@ -282,6 +287,53 @@ const LDR_PRE_INDEX: u32 = 0xf840_0c00; // LDR Xt, [Xn, #imm9]!
 const LDAPR_MASK: u32 = 0x3fff_fc00;
 const LDAPR: u32 = 0x38bf_c000; // LDAPR{B,H} Wt/Xt, [Xn] (size in bits 31:30)
 const LDAR: u32 = 0x08df_fc00; // LDAR{B,H} Wt/Xt, [Xn]
+const BUCKET_LOAD: u32 = 0xa8ff_25b1; // LDP X17, X9, [X13], #-16
+const BUCKET_COMPARE: u32 = 0xeb01_013f; // CMP X9, X1
+const BUCKET_SIGN: u32 = 0xca01_014a; // EOR X10, X10, X1
+const BRANCH_COND_MASK: u32 = 0xff00_001f;
+const BRANCH_NE: u32 = 0x5400_0001; // B.NE label
+const CBZ_X9: u32 = 0xb400_0009; // CBZ X9, label
+
+// empty_slot_check is what the word at off becomes on a host without LSE2, or 0 where it stays.
+// A method cache's entry is 16 bytes (IMP + SEL). libobjc fills an empty entry with STP and
+// objc_msgSend reads it with LDP without a lock: without Armv8.4 LSE2 the two 8-byte halves can
+// tear, reading the new selector with IMP == 0. Replace the dead PAuth discriminator setup
+// (`eor x10, x10, x1`) with `cbz x17, miss`.
+fn empty_slot_check(b: &[u8], off: usize, start: usize, end: usize) -> u32 {
+    if u32_le(b, off) != BUCKET_SIGN
+        || off < start + 12
+        || u32_le(b, off - 12) != BUCKET_LOAD
+        || u32_le(b, off - 8) != BUCKET_COMPARE
+    {
+        return 0;
+    }
+    let target = |at: usize, w: u32| -> Option<usize> {
+        let delta = i64::from(((w << 8) as i32) >> 13) * 4; // imm19
+        usize::try_from((at as i64).checked_add(delta)?).ok()
+    };
+    let bne = u32_le(b, off - 4);
+    if bne & BRANCH_COND_MASK != BRANCH_NE {
+        return 0;
+    }
+    let Some(next) = target(off - 4, bne) else {
+        return 0;
+    };
+    if next < start || next + 4 > end {
+        return 0;
+    }
+    let cbz = u32_le(b, next);
+    if cbz & BRANCH_COND_MASK != CBZ_X9 {
+        return 0;
+    }
+    let Some(miss) = target(next, cbz) else {
+        return 0;
+    };
+    let rel = (miss as i64 - off as i64) >> 2;
+    if !(-(1 << 18)..(1 << 18)).contains(&rel) {
+        return 0;
+    }
+    cbz64(off as u64, 17, miss as u64)
+}
 
 // plain_ldapr is LDAPR's LDAR, or 0 where w is no LDAPR.
 fn plain_ldapr(w: u32) -> u32 {
@@ -434,6 +486,9 @@ fn rewrite_code(b: &mut [u8], m: Mapping, o: Options, tsd: &mut Vec<u64>) -> usi
                         }
                         if p == 0 && o.ldar {
                             p = plain_ldapr(w);
+                        }
+                        if p == 0 && o.no_lse2 {
+                            p = empty_slot_check(b, off, from, sect_end);
                         }
                         if p != 0 {
                             put_u32_le(b, off, p);
@@ -618,19 +673,28 @@ pub struct Options {
     pub ldar: bool,
     /// XPACI to NOP, the stubs' BRAA to BR: for a host without PAuth.
     pub no_pauth: bool,
+    /// objc_msgSend checks for an entry read in halves: for a host without LSE2.
+    pub no_lse2: bool,
 }
 
 const AT_HWCAP: u64 = 16;
 const HWCAP_LRCPC: u64 = 1 << 15;
+const HWCAP_USCAT: u64 = 1 << 25;
 const HWCAP_PACA: u64 = 1 << 30;
+
+fn host_options_for(os: &str, arch: &str, hwcap: impl Fn(u64) -> bool) -> Options {
+    let linux = matches!(os, "linux" | "android");
+    let arm64 = arch == "aarch64";
+    Options {
+        ldar: linux && arm64 && !hwcap(HWCAP_LRCPC),
+        no_pauth: linux && arm64 && !hwcap(HWCAP_PACA),
+        no_lse2: linux && arm64 && !hwcap(HWCAP_USCAT),
+    }
+}
 
 /// HostOptions are the options for the machine fwprep runs on.
 pub fn host_options() -> Options {
-    let linux = cfg!(any(target_os = "linux", target_os = "android"));
-    Options {
-        ldar: cfg!(all(target_os = "linux", target_arch = "aarch64")) && !host_hw_cap(HWCAP_LRCPC),
-        no_pauth: linux && cfg!(target_arch = "aarch64") && !host_hw_cap(HWCAP_PACA),
-    }
+    host_options_for(std::env::consts::OS, std::env::consts::ARCH, host_hw_cap)
 }
 
 // host_hw_cap reports whether AT_HWCAP has bit; true where the auxiliary vector cannot be read.
@@ -990,11 +1054,17 @@ pub fn cache_cmd(args: &[String]) -> Result<()> {
         o.no_pauth,
         "rewrite XPACI and the stubs' BRAA, for a device without PAuth (the default on such a device)",
     );
+    fl.bool(
+        "nolse2",
+        o.no_lse2,
+        "guard objc_msgSend against torn 16-byte reads, for a device without LSE2 (the default on such a device)",
+    );
     fl.parse(args)?;
     let from = fl.get_str("from");
     let patch_only = fl.get_bool("patch-only");
     o.ldar = fl.get_bool("ldar");
     o.no_pauth = fl.get_bool("nopauth");
+    o.no_lse2 = fl.get_bool("nolse2");
     if fl.narg() != 1 || (!from.is_empty() && patch_only) {
         return Err(Error::Usage);
     }
@@ -1193,17 +1263,17 @@ mod tests {
 
         assert_eq!(rewrite_code(&mut b, m, Options::default(), &mut Vec::new()), 0);
         assert_eq!(read9(&b), unchanged);
-        assert_eq!(rewrite_code(&mut b, m, Options { ldar: true, no_pauth: false }, &mut Vec::new()), 0);
+        assert_eq!(rewrite_code(&mut b, m, Options { ldar: true, ..Options::default() }, &mut Vec::new()), 0);
         assert_eq!(read9(&b), unchanged);
-        assert_eq!(rewrite_code(&mut b, m, Options { ldar: false, no_pauth: true }, &mut Vec::new()), 1);
+        assert_eq!(rewrite_code(&mut b, m, Options { no_pauth: true, ..Options::default() }, &mut Vec::new()), 1);
         assert_eq!(read9(&b), stubs);
-        assert_eq!(rewrite_code(&mut b, m, Options { ldar: false, no_pauth: true }, &mut Vec::new()), 0);
+        assert_eq!(rewrite_code(&mut b, m, Options { no_pauth: true, ..Options::default() }, &mut Vec::new()), 0);
         assert_eq!(read9(&b), stubs);
     }
 
     #[test]
     fn test_rewrite_code_xpaci() {
-        for o in [Options::default(), Options { ldar: false, no_pauth: true }] {
+        for o in [Options::default(), Options { no_pauth: true, ..Options::default() }] {
             let (mut b, m) = pauth_image("/usr/lib/libobjc.A.dylib");
             let foff = m.foff as usize;
             put_u32_le(&mut b, foff + 0x1000, 0xdac1_43f1); // xpaci x17
@@ -1220,7 +1290,7 @@ mod tests {
         let foff = m.foff as usize;
         put_u32_le(&mut b, foff + 0x2000, STUB_LOAD);
         put_u32_le(&mut b, foff + 0x2004, STUB_BRANCH);
-        assert_eq!(rewrite_code(&mut b, m, Options { ldar: false, no_pauth: true }, &mut Vec::new()), 2);
+        assert_eq!(rewrite_code(&mut b, m, Options { no_pauth: true, ..Options::default() }, &mut Vec::new()), 2);
         assert_eq!(words(&b, &[foff + 0x2000, foff + 0x2004]), vec![STUB_LOAD, STUB_BRANCH]);
     }
 
@@ -1242,7 +1312,7 @@ mod tests {
 
     #[test]
     fn test_rewrite_code_ldar() {
-        for o in [Options::default(), Options { ldar: true, no_pauth: false }] {
+        for o in [Options::default(), Options { ldar: true, ..Options::default() }] {
             let (mut b, m) = pauth_image("/usr/lib/libobjc.A.dylib");
             let foff = m.foff as usize;
             put_u32_le(&mut b, foff + 0x1004, 0xf8bf_c020); // ldapr x0, [x1]
@@ -1255,7 +1325,110 @@ mod tests {
     #[test]
     fn test_rewrite_pauth_keeps_corecrypto() {
         let (mut b, m) = pauth_image("/usr/lib/system/libcorecrypto.dylib");
-        assert_eq!(rewrite_code(&mut b, m, Options { ldar: true, no_pauth: false }, &mut Vec::new()), 0);
+        assert_eq!(rewrite_code(&mut b, m, Options { ldar: true, ..Options::default() }, &mut Vec::new()), 0);
+    }
+
+    #[test]
+    fn test_host_options() {
+        let cases: &[(&str, &str, &str, &[u64], Options)] = &[
+            (
+                "Android without RCpc, PAuth or LSE2",
+                "android",
+                "aarch64",
+                &[],
+                Options { ldar: true, no_pauth: true, no_lse2: true },
+            ),
+            ("Android with all", "android", "aarch64", &[HWCAP_LRCPC, HWCAP_PACA, HWCAP_USCAT], Options::default()),
+            (
+                "Android without RCpc",
+                "android",
+                "aarch64",
+                &[HWCAP_PACA, HWCAP_USCAT],
+                Options { ldar: true, no_pauth: false, no_lse2: false },
+            ),
+            (
+                "Android without PAuth",
+                "android",
+                "aarch64",
+                &[HWCAP_LRCPC, HWCAP_USCAT],
+                Options { ldar: false, no_pauth: true, no_lse2: false },
+            ),
+            (
+                "Android without LSE2",
+                "android",
+                "aarch64",
+                &[HWCAP_LRCPC, HWCAP_PACA],
+                Options { ldar: false, no_pauth: false, no_lse2: true },
+            ),
+            (
+                "Linux without RCpc, PAuth or LSE2",
+                "linux",
+                "aarch64",
+                &[],
+                Options { ldar: true, no_pauth: true, no_lse2: true },
+            ),
+            ("macOS keeps defaults", "macos", "aarch64", &[], Options::default()),
+            ("non-arm64 Android", "android", "x86_64", &[], Options::default()),
+        ];
+        for &(name, os, arch, bits, want) in cases {
+            let got = host_options_for(os, arch, |b| bits.contains(&b));
+            assert_eq!(got, want, "{name}");
+        }
+    }
+
+    #[test]
+    fn test_rewrite_method_lookup_empty_slot_check() {
+        let lookup: &[u32] = &[
+            0xa8ff_25b1, //    ldp  x17, x9, [x13], #-16
+            0xeb01_013f, //    cmp  x9, x1
+            0x5400_0081, //    b.ne 1f
+            0xca01_014a, // 2: eor  x10, x10, x1
+            0xca10_014a, //    eor  x10, x10, x16
+            0xd61f_0220, //    br   x17
+            0xb400_0089, // 1: cbz  x9, 3f
+            0xeb0a_01bf, //    cmp  x13, x10
+            0x54ff_ff02, //    b.hs to the ldp
+            0xd503_201f, //    nop
+            0xd503_201f, // 3: the miss
+        ];
+        const EOR: usize = 3;
+        const NEXT: usize = 6;
+        let with = |i: usize, w: u32| -> Vec<u32> {
+            let mut l = lookup.to_vec();
+            l[i] = w;
+            l
+        };
+        let run = |code: &[u32], o: Options| -> (Vec<u32>, usize) {
+            let (mut b, m) = pauth_image("/usr/lib/libobjc.A.dylib");
+            let foff = m.foff as usize;
+            put_u64_le(&mut b, foff + 32 + 72 + 40, (code.len() * 4) as u64);
+            for (i, &w) in code.iter().enumerate() {
+                put_u32_le(&mut b, foff + 0x1000 + i * 4, w);
+            }
+            let n = rewrite_code(&mut b, m, o, &mut Vec::new());
+            assert_eq!(rewrite_code(&mut b, m, o, &mut Vec::new()), 0, "second pass must be idempotent");
+            let got = (0..code.len()).map(|i| u32_le(&b, foff + 0x1000 + i * 4)).collect();
+            (got, n)
+        };
+
+        let (got, n) = run(lookup, Options { no_lse2: true, ..Options::default() });
+        assert_eq!(n, 1);
+        assert_eq!(got, with(EOR, 0xb400_00f1)); // cbz x17, 3f
+
+        let unchanged_cases: &[(&str, Vec<u32>, Options)] = &[
+            ("a host with LSE2", lookup.to_vec(), Options { ldar: true, no_pauth: true, no_lse2: false }),
+            ("another load", with(0, 0xa940_2511), Options { no_lse2: true, ..Options::default() }),
+            ("another compare", with(1, 0xeb02_013f), Options { no_lse2: true, ..Options::default() }),
+            ("b.eq", with(2, 0x5400_0080), Options { no_lse2: true, ..Options::default() }),
+            ("b.ne out of the section", with(2, 0x5400_1001), Options { no_lse2: true, ..Options::default() }),
+            ("b.ne before the section", with(2, 0x54ff_f001), Options { no_lse2: true, ..Options::default() }),
+            ("no cbz x9 there", with(NEXT, 0xb400_008a), Options { no_lse2: true, ..Options::default() }),
+            ("the section's start", lookup[EOR..].to_vec(), Options { no_lse2: true, ..Options::default() }),
+        ];
+        for (name, code, o) in unchanged_cases {
+            let (got, n) = run(code, *o);
+            assert_eq!((n, &got), (0, code), "{name}");
+        }
     }
 
     #[test]
