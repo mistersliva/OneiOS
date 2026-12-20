@@ -5,6 +5,11 @@
 hooks file checked against the pinned plug-in source; **not run in a guest**.
 # GPU: virtio-gpu 3D on the phone's Adreno
 
+The native GSI scanout window reserves eight callback slots after the standard
+64-bit ANativeWindow operations. Unsupported vendor queries return `-ENOSYS`.
+The host layout test checks the callback offset and total size. An OEM loader
+calling these slots still needs validation on that device.
+
 **Hosted XNU default Metal runtime: `UniXNU/NativeMetal` (`NativeAdrenoMetalV2`, 2026-12-20).**
 `oneios-tool build guest metal`, `build all`, and `release` now default to
 [UniXNU/NativeMetal](https://github.com/UniXNU/NativeMetal) (`24d15979`) for hosted XNU (`xnuhost`),

@@ -257,7 +257,12 @@ struct AndroidNativeBase {
     dec_ref: unsafe extern "C" fn(*mut AndroidNativeBase),
 }
 
-/// Exact AOSP 64-bit `struct ANativeWindow` layout (192 bytes).
+/// Exact AOSP 64-bit `struct ANativeWindow` layout plus `reserved_proc` tail slots.
+///
+/// Standard AOSP defines `void* reserved_proc[2]` at offsets `0xc0` and `0xc8`; OEM Android 17
+/// `libvulkan.so` builds (e.g. OPlus/ColorOS GSIs) call `[win + 0xc8]` unconditionally during
+/// `vkCreateAndroidSurfaceKHR` and skip `[win + 0xd0..0xe0]` when it returns non-zero. Keeping 8
+/// trailing stub pointers returning `-ENOSYS` prevents OEM loaders from jumping into Rust fields.
 #[repr(C)]
 struct RawANativeWindow {
     common: AndroidNativeBase,
@@ -279,6 +284,7 @@ struct RawANativeWindow {
     dequeue_buffer: unsafe extern "C" fn(*mut RawANativeWindow, *mut *mut c_void, *mut c_int) -> c_int,
     queue_buffer: unsafe extern "C" fn(*mut RawANativeWindow, *mut c_void, c_int) -> c_int,
     cancel_buffer: unsafe extern "C" fn(*mut RawANativeWindow, *mut c_void, c_int) -> c_int,
+    reserved_proc: [unsafe extern "C" fn(*mut RawANativeWindow) -> c_int; 8],
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -651,6 +657,7 @@ impl ScanoutWindow {
             dequeue_buffer: anw_dequeue_buffer,
             queue_buffer: anw_queue_buffer,
             cancel_buffer: anw_cancel_buffer,
+            reserved_proc: [anw_reserved_unsupported; 8],
         };
         let inner = Box::into_raw(Box::new(ScanoutWindowInner {
             raw,
@@ -737,6 +744,10 @@ unsafe extern "C" fn anw_dec_ref(base: *mut AndroidNativeBase) {
 
 unsafe extern "C" fn anw_set_swap_interval(_w: *mut RawANativeWindow, _interval: c_int) -> c_int {
     0
+}
+
+unsafe extern "C" fn anw_reserved_unsupported(_w: *mut RawANativeWindow) -> c_int {
+    -libc::ENOSYS
 }
 
 unsafe extern "C" fn anw_lock_buffer_deprecated(_w: *mut RawANativeWindow, _buf: *mut c_void) -> c_int {
@@ -1266,7 +1277,9 @@ mod tests {
         assert_eq!(offset_of!(RawANativeWindow, dequeue_buffer), 0xa8);
         assert_eq!(offset_of!(RawANativeWindow, queue_buffer), 0xb0);
         assert_eq!(offset_of!(RawANativeWindow, cancel_buffer), 0xb8);
-        assert_eq!(size_of::<RawANativeWindow>(), 0xc0);
+        assert_eq!(offset_of!(RawANativeWindow, reserved_proc), 0xc0);
+        assert_eq!(size_of::<RawANativeWindow>(), 0x100);
+        assert_eq!(unsafe { anw_reserved_unsupported(std::ptr::null_mut()) }, -libc::ENOSYS);
     }
 
     #[test]
