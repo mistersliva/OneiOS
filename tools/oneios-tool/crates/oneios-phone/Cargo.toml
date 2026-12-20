@@ -27,6 +27,7 @@ flate2 = { version = "1", features = ["zlib-rs"] }
 apk-info-zip = "1.1"
 oneios-log.workspace = true
 oneios-fwprep = { path = "../oneios-fwprep" }
+oneios-gsi.workspace = true
 oneios-image.workspace = true
 oneios-package.workspace = true
 oneios-tweaks.workspace = true

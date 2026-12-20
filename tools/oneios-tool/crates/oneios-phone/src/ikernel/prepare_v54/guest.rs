@@ -57,6 +57,59 @@ pub(super) struct Payload {
     files: Vec<(PathBuf, String, u32)>,
     stamp: String,
     camera_zoom: bool,
+    synthesized_sums: bool,
+}
+
+/// Compute the `runtime.sha256` manifest text (`<sha256>  <rel>\n`, sorted) for every regular
+/// file inside `runtime_dir`. Refuses symlinks at `runtime_dir` or anywhere within it.
+pub fn compute_runtime_sha256(runtime_dir: &Path) -> Result<String> {
+    let meta = runtime_dir.symlink_metadata().with_context(|| runtime_dir.display().to_string())?;
+    ensure!(meta.is_dir(), "expected a runtime directory at {}", runtime_dir.display());
+    let canonical = runtime_dir.canonicalize().with_context(|| runtime_dir.display().to_string())?;
+    fn walk(top: &Path, rel: &str, out: &mut Vec<String>) -> Result<()> {
+        let here = if rel.is_empty() { top.to_path_buf() } else { top.join(rel) };
+        for entry in fs::read_dir(&here).with_context(|| here.display().to_string())? {
+            let entry = entry?;
+            let name = entry
+                .file_name()
+                .into_string()
+                .map_err(|n| anyhow::anyhow!("{}: non-UTF-8 runtime entry {n:?}", here.display()))?;
+            let path = if rel.is_empty() { name } else { format!("{rel}/{name}") };
+            let kind = entry.file_type()?;
+            ensure!(!kind.is_symlink(), "refusing symlink in staged runtime: {path}");
+            if kind.is_dir() {
+                walk(top, &path, out)?;
+            } else if kind.is_file() {
+                out.push(path);
+            }
+        }
+        Ok(())
+    }
+    let mut rels = Vec::new();
+    walk(&canonical, "", &mut rels)?;
+    rels.sort();
+    ensure!(!rels.is_empty(), "staged runtime directory {} is empty", runtime_dir.display());
+    let mut sums = String::new();
+    for rel in rels {
+        let hash = oneios_common::sha256_file(canonical.join(&rel))?.1;
+        sums.push_str(&format!("{hash}  {rel}\n"));
+    }
+    Ok(sums)
+}
+
+/// Compute and atomically write `runtime.sha256` (mode 0600) for `runtime_dir` to `sha_path`.
+/// Used by `phone ikernel stage`, `phone gsi stage`, and Treble runtime staging so `prepare-v54`
+/// always has a verified manifest beside `runtime/`. Returns the written manifest text.
+pub fn write_runtime_sha256(runtime_dir: &Path, sha_path: &Path) -> Result<String> {
+    let sums = compute_runtime_sha256(runtime_dir)?;
+    let parent = sha_path.parent().context("runtime.sha256 path has no parent")?;
+    ensure!(parent.symlink_metadata()?.is_dir(), "expected a directory at {}", parent.display());
+    if let Some(m) = optional(sha_path)? {
+        ensure!(m.is_file(), "refusing non-regular file at {}", sha_path.display());
+    }
+    oneios_fwprep::util::write_file_atomic(sha_path, sums.as_bytes()).map_err(|e| anyhow::anyhow!("{e}"))?;
+    fs::set_permissions(sha_path, Permissions::from_mode(0o600))?;
+    Ok(sums)
 }
 
 fn verify_runtime_file(sums: &str, file: &str, path: &Path) -> Result<()> {
@@ -96,8 +149,15 @@ impl Payload {
             files.push((bundle.join(name), format!("System/Library/Extensions/reims-graphics.bundle/{name}"), mode));
         }
         let sums = stage.join("runtime.sha256");
-        regular(&sums)?;
-        let mut stamp = oneios_common::sha256_file(sums)?.1;
+        let (mut stamp, synthesized_sums) = if optional(&sums)?.is_some() {
+            regular(&sums)?;
+            (oneios_common::sha256_file(sums)?.1, false)
+        } else {
+            // Treble / GSI staging may omit stage/runtime.sha256; compute a deterministic
+            // manifest over the staged runtime directory without modifying the stage.
+            let computed = compute_runtime_sha256(&runtime)?;
+            (oneios_common::sha256_hex(computed.as_bytes()), true)
+        };
         if !super::super::session_flag(config, "ikernel-home-grid", true)? {
             stamp.push_str(":stock-grid");
         }
@@ -105,13 +165,20 @@ impl Payload {
             let size = regular(src).context("incomplete iKernel guest kit. Update the runtime")?;
             ensure!(size > 0 || src.ends_with("wire-version-3"), "empty guest file {}", src.display());
         }
-        Ok(Self { files, stamp, camera_zoom })
+        Ok(Self { files, stamp, camera_zoom, synthesized_sums })
     }
 
     fn runtime_sums(&self, stage: &Path) -> Result<String> {
         let path = stage.join("runtime.sha256");
-        regular(&path)?;
-        let sums = fs::read_to_string(path)?;
+        let sums = if optional(&path)?.is_some() {
+            regular(&path)?;
+            fs::read_to_string(path)?
+        } else if self.synthesized_sums {
+            compute_runtime_sha256(&stage.join("runtime"))?
+        } else {
+            regular(&path)?;
+            unreachable!()
+        };
         ensure!(
             self.stamp.split(':').next() == Some(oneios_common::sha256_hex(sums.as_bytes()).as_str()),
             "runtime changed during iOS preparation. Try again"
@@ -399,11 +466,28 @@ fn publish(cleanup: oneios_common::job::Temp, root: &Path, updates: &[(&str, u32
 }
 
 pub(super) fn android_model() -> Result<String> {
-    let prop = Command::new("/system/bin/getprop").arg("ro.product.model").output()?;
-    ensure!(prop.status.success(), "model unavailable");
-    let model = std::str::from_utf8(&prop.stdout)?.trim();
-    ensure!(!model.is_empty(), "model unavailable");
-    Ok(model.to_owned())
+    for prop_name in ["ro.product.model", "ro.product.vendor.model", "ro.product.odm.model", "ro.product.device"] {
+        match Command::new("/system/bin/getprop").arg(prop_name).output() {
+            Ok(prop) if prop.status.success() => {
+                let model = std::str::from_utf8(&prop.stdout)?.trim();
+                if !model.is_empty() {
+                    return Ok(model.to_owned());
+                }
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if let Ok(model) = std::env::var("ONEIOS_HOST_MODEL") {
+                    let trimmed = model.trim();
+                    if !trimmed.is_empty() {
+                        return Ok(trimmed.to_owned());
+                    }
+                }
+                return Ok("treble-gsi".to_owned());
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok("treble-gsi".to_owned())
 }
 
 fn prepare_camera(stage: &Path, root: &Path, tmp: &Path, config: &str) -> Result<()> {
@@ -814,7 +898,8 @@ mod tests {
         parent_dirs(&tmp, STAMP).unwrap();
         fs::write(tmp.join(AIRPLAY_PREFS), b"merged").unwrap();
         fs::write(tmp.join(STAMP), b"installed").unwrap();
-        let mut payload = Payload { files: Vec::new(), stamp: "installed".into(), camera_zoom: false };
+        let mut payload =
+            Payload { files: Vec::new(), stamp: "installed".into(), camera_zoom: false, synthesized_sums: false };
         assert!(!payload.current(&root).unwrap());
         publish(work, &root, &[(AIRPLAY_PREFS, 0o600), (STAMP, 0o600)]).unwrap();
         assert_eq!(fs::read(root.join(AIRPLAY_PREFS)).unwrap(), b"merged");
@@ -822,5 +907,40 @@ mod tests {
         assert!(payload.current(&root).unwrap());
         payload.stamp = "upgrade".into();
         assert!(!payload.current(&root).unwrap());
+    }
+
+    #[test]
+    fn write_runtime_sha256_and_absent_sums_fallback_work_cleanly_for_treble() {
+        let (stage, _guard) = super::super::tests::fixture();
+        let _guest = legacy_kit(&stage);
+        let sums_path = stage.join("runtime.sha256");
+        fs::remove_file(&sums_path).unwrap();
+
+        // Without runtime.sha256 (Treble / GSI stage), Payload::load synthesizes a deterministic
+        // manifest over stage/runtime/ without modifying disk and still detects mid-run tampering.
+        let payload = Payload::load(&stage, "", "Pixel 9 Pro", "24C69").unwrap();
+        assert!(payload.synthesized_sums);
+        assert!(!sums_path.exists());
+        let sums = payload.runtime_sums(&stage).unwrap();
+        assert!(sums.contains("  lib/guest/reims-graphics.bundle/reims-graphics\n"));
+
+        // Modifying a runtime file after load is caught even without runtime.sha256 on disk.
+        let bundle_bin = stage.join("runtime/lib/guest/reims-graphics.bundle/reims-graphics");
+        let saved = fs::read(&bundle_bin).unwrap();
+        fs::write(&bundle_bin, b"tampered").unwrap();
+        assert!(payload.runtime_sums(&stage).unwrap_err().to_string().contains("runtime changed"));
+        fs::write(&bundle_bin, &saved).unwrap();
+
+        // write_runtime_sha256 produces the exact same manifest at mode 0600.
+        let written = write_runtime_sha256(&stage.join("runtime"), &sums_path).unwrap();
+        assert_eq!(written, sums);
+        assert_eq!(fs::metadata(&sums_path).unwrap().permissions().mode() & 0o777, 0o600);
+        let from_file = Payload::load(&stage, "", "Pixel 9 Pro", "24C69").unwrap();
+        assert!(!from_file.synthesized_sums);
+        assert_eq!(from_file.stamp, payload.stamp);
+
+        // Symlinks inside runtime/ are rejected.
+        symlink(stage.join("runtime/bin/ikernel"), stage.join("runtime/bad-link")).unwrap();
+        assert!(compute_runtime_sha256(&stage.join("runtime")).unwrap_err().to_string().contains("symlink"));
     }
 }

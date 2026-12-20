@@ -1,27 +1,32 @@
 #!/bin/sh
 # OneiOS Standalone Project Treble boot entrypoint (/system/bin/oneios-treble-init).
-# Started by /system/etc/init/oneios-treble.rc after post-fs-data has mounted /data.
-# Runs xnuhost directly over unmodified /vendor Treble HALs with zero Android framework.
+# Started by /system/etc/init/oneios-treble.rc after /data is mounted on FBE or unencrypted devices.
+# Boots iOS 27.3 (24C69) directly with the native iKernel runtime over unmodified /vendor Treble
+# HALs (no Gunyah virtualization, full CPU/RAM/GPU access, zero Android framework).
 #
 # Safety contract (AGENTS.md / oneos/interface.md):
 # - Never touches /sys/power, never grabs side keys, never reboots.
 # - Never auto-marks slot _b successful (bootloader auto-rolls back to slot _a on failure
-#   until the host explicitly runs `scripts/treble/build-gsi.sh mark-good`).
+#   until the host explicitly runs `oneios-tool phone gsi mark-good`).
 # - Always keeps adbd running so root ADB debugging/recovery works even if staging is missing.
+# - Leaves thermal / 55 C battery safeguard enforcement active in xnuhost (session-mode=takeover).
 set -eu
 
 STAGE=/data/local/tmp/oneios
 LOG_DIR=$STAGE/logs
 SESSION_DIR=$STAGE/session
 CONF_DIR=$STAGE/config
+DATA_DIR=$STAGE/data
 INIT_LOG=$LOG_DIR/treble-init.log
 XNUHOST_LOG=$LOG_DIR/xnuhost.log
 XNUHOST_BIN=$STAGE/runtime/bin/xnuhost
+IKERNEL_BIN=$STAGE/runtime/bin/ikernel
+DEFAULT_IKERNEL_ROOT=$STAGE/ikernel-root
 IMAGE_MANIFEST=$STAGE/image/manifest.json
 CONF_FILE=$CONF_DIR/xnuhost.conf
 A64_TABLE=$CONF_DIR/a64-patch-table.bin
 
-mkdir -p "$LOG_DIR" "$SESSION_DIR" "$CONF_DIR" 2>/dev/null || true
+mkdir -p "$LOG_DIR" "$SESSION_DIR" "$CONF_DIR" "$DATA_DIR" "$DATA_DIR/ikernel-scratch" 2>/dev/null || true
 
 log_line() {
 	ts=$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo "boot")
@@ -35,11 +40,18 @@ klog() {
 	fi
 }
 
+conf_get() {
+	key=$1
+	[ -r "$CONF_FILE" ] || return 0
+	sed -n "s/^[[:space:]]*${key}[[:space:]]*=[[:space:]]*//p" "$CONF_FILE" 2>/dev/null | tail -n 1 | tr -d '\r'
+}
+
 slot=$(getprop ro.boot.slot_suffix 2>/dev/null || echo "unknown")
-klog "init starting (slot=${slot})"
+crypto=$(getprop ro.crypto.state 2>/dev/null || echo "unknown")
+klog "init starting (slot=${slot} crypto=${crypto})"
 
 # Ensure adb_root, adbd, and USB configfs UDC are active so root ADB is always reachable
-# without system_server's UsbDeviceManager.
+# without system_server's UsbDeviceManager (works on both g1/b.1 and vendor-named gadgets).
 setprop ro.oneios.treble.standalone 1 2>/dev/null || true
 setprop persist.sys.usb.config adb 2>/dev/null || true
 setprop service.adb.root 1 2>/dev/null || true
@@ -48,6 +60,7 @@ start adb_root 2>/dev/null || true
 setprop sys.usb.configfs 1 2>/dev/null || true
 setprop sys.usb.config adb 2>/dev/null || true
 start adbd 2>/dev/null || true
+
 usb_cfgfs=$(getprop sys.usb.configfs 2>/dev/null || true)
 usb_ctrl=$(getprop sys.usb.controller 2>/dev/null || true)
 if [ -z "$usb_ctrl" ]; then
@@ -59,21 +72,44 @@ if [ -z "$usb_ctrl" ]; then
 	done
 fi
 usb_ffs=$(getprop sys.usb.ffs.ready 2>/dev/null || true)
-usb_udc=$(cat /config/usb_gadget/g1/UDC 2>/dev/null || true)
-if [ -z "$usb_udc" ] && [ -n "$usb_ctrl" ] && [ -d /config/usb_gadget/g1/functions/ffs.adb ]; then
-	echo 0x18d1 >/config/usb_gadget/g1/idVendor 2>/dev/null || true
-	echo 0x4e11 >/config/usb_gadget/g1/idProduct 2>/dev/null || true
-	echo adb >/config/usb_gadget/g1/configs/b.1/strings/0x409/configuration 2>/dev/null || true
-	if [ ! -e /config/usb_gadget/g1/configs/b.1/f1 ] && [ ! -e /config/usb_gadget/g1/configs/b.1/function0 ]; then
-		ln -s /config/usb_gadget/g1/functions/ffs.adb /config/usb_gadget/g1/configs/b.1/f1 2>/dev/null || true
+
+bind_usb_gadget() {
+	gadget=$1
+	[ -d "$gadget" ] || return 1
+	[ -n "$usb_ctrl" ] || return 1
+	[ -d "$gadget/functions/ffs.adb" ] || return 1
+	cur_udc=$(cat "$gadget/UDC" 2>/dev/null || true)
+	[ -z "$cur_udc" ] || return 0
+	cfg=""
+	for c in "$gadget/configs/b.1" "$gadget/configs/c.1" "$gadget/configs"/*; do
+		if [ -d "$c" ]; then
+			cfg=$c
+			break
+		fi
+	done
+	[ -n "$cfg" ] || return 1
+	cfg_name=$(basename "$cfg")
+	echo 0x18d1 >"$gadget/idVendor" 2>/dev/null || true
+	echo 0x4e11 >"$gadget/idProduct" 2>/dev/null || true
+	echo adb >"$cfg/strings/0x409/configuration" 2>/dev/null || true
+	if [ ! -e "$cfg/f1" ] && [ ! -e "$cfg/function0" ] && [ ! -e "$cfg/ffs.adb" ]; then
+		ln -s "$gadget/functions/ffs.adb" "$cfg/f1" 2>/dev/null || true
 	fi
-	if [ ! -e /config/usb_gadget/g1/os_desc/b.1 ]; then
-		ln -s /config/usb_gadget/g1/configs/b.1 /config/usb_gadget/g1/os_desc/b.1 2>/dev/null || true
+	if [ -d "$gadget/os_desc" ] && [ ! -e "$gadget/os_desc/$cfg_name" ]; then
+		ln -s "$cfg" "$gadget/os_desc/$cfg_name" 2>/dev/null || true
 	fi
-	echo "$usb_ctrl" >/config/usb_gadget/g1/UDC 2>/dev/null || true
+	echo "$usb_ctrl" >"$gadget/UDC" 2>/dev/null || true
 	setprop sys.usb.state adb 2>/dev/null || true
-	usb_udc=$(cat /config/usb_gadget/g1/UDC 2>/dev/null || true)
-fi
+	return 0
+}
+
+usb_udc=""
+for g in /config/usb_gadget/g1 /config/usb_gadget/*; do
+	[ -d "$g" ] || continue
+	bind_usb_gadget "$g" || true
+	usb_udc=$(cat "$g/UDC" 2>/dev/null || true)
+	[ -z "$usb_udc" ] || break
+done
 klog "adbd ensured active (configfs=${usb_cfgfs:-?} ctrl=${usb_ctrl:-?} ffs_ready=${usb_ffs:-?} udc=${usb_udc:-empty})"
 
 # Guard against duplicate invocation if already running.
@@ -87,19 +123,67 @@ if [ -r "$SESSION_DIR/xnuhost.pid" ]; then
 	fi
 fi
 
-# post-fs-data has already mounted /data before `on boot` runs; verify staged payload directly.
-if [ ! -x "$XNUHOST_BIN" ] || [ ! -f "$IMAGE_MANIFEST" ]; then
-	klog "staged OneiOS payload incomplete (xnuhost=${XNUHOST_BIN} manifest=${IMAGE_MANIFEST}); leaving adbd up"
+# Resolve engine: iKernel is the Treble GSI default (full system resources, zero Gunyah virtualization).
+engine=$(conf_get engine)
+if [ -z "$engine" ]; then
+	engine=$(getprop ro.oneios.treble.engine 2>/dev/null || true)
+fi
+[ -n "$engine" ] || engine=ikernel
+
+case "$engine" in
+ikernel) ;;
+xnu) ;;
+gunyah)
+	klog "REFUSING engine=gunyah in Treble GSI (Gunyah virtualization is disabled here; use engine=ikernel)"
+	exit 0
+	;;
+*)
+	klog "unknown engine='${engine}'; defaulting to ikernel"
+	engine=ikernel
+	;;
+esac
+
+if [ ! -x "$XNUHOST_BIN" ]; then
+	klog "missing xnuhost at ${XNUHOST_BIN}; stage runtime with 'oneios-tool phone gsi stage' (adbd stays up)"
 	exit 0
 fi
 
-# Stop any running vendor HWC composer so /dev/dri/card0 DRM master is free for xnuhost.
+ikernel_root=$(conf_get ikernel-root)
+[ -n "$ikernel_root" ] || ikernel_root=$DEFAULT_IKERNEL_ROOT
+
+if [ "$engine" = "ikernel" ]; then
+	if [ ! -x "$IKERNEL_BIN" ]; then
+		klog "missing ikernel at ${IKERNEL_BIN}; stage iKernel runtime with 'oneios-tool phone gsi stage' (adbd stays up)"
+		exit 0
+	fi
+	if [ ! -x "$ikernel_root/sbin/launchd" ]; then
+		klog "missing prepared iKernel root at ${ikernel_root}/sbin/launchd; run 'oneios-tool phone gsi stage --profile 24C69' (adbd stays up)"
+		exit 0
+	fi
+	if [ -r "$ikernel_root/System/Library/Caches/idroid/identity" ]; then
+		ios_id=$(tr '\n' ' ' <"$ikernel_root/System/Library/Caches/idroid/identity" 2>/dev/null || true)
+		klog "ikernel root verified (${ikernel_root}; ${ios_id})"
+	else
+		klog "ikernel root verified (${ikernel_root})"
+	fi
+else
+	if [ ! -f "$IMAGE_MANIFEST" ]; then
+		klog "hosted engine=xnu requested but ${IMAGE_MANIFEST} is missing; leaving adbd up"
+		exit 0
+	fi
+fi
+
+# Stop any running HIDL or AIDL vendor HWC composer so DRM master is free for xnuhost.
 for svc in \
+	vendor.hwcomposer-3 \
+	vendor.graphics.composer-3 \
 	vendor.hwcomposer-2-4 \
 	vendor.hwcomposer-2-3 \
 	vendor.hwcomposer-2-2 \
 	vendor.hwcomposer-2-1 \
-	vendor.qti.hardware.display.composer; do
+	vendor.qti.hardware.display.composer \
+	vendor.qti.hardware.display.composer-service \
+	vendor.samsung.hardware.graphics.composer; do
 	stop "$svc" 2>/dev/null || true
 done
 
@@ -134,60 +218,48 @@ for bl_dir in /sys/class/backlight/* /sys/class/leds/lcd-backlight; do
 	fi
 done
 
-# Unlock full CPU clocks (performance governor) and disable Qualcomm core_ctl isolation.
-for p in /sys/devices/system/cpu/cpufreq/policy*; do
-	[ -w "$p/scaling_governor" ] || continue
-	echo performance >"$p/scaling_governor" 2>/dev/null || true
-done
-
-for c in /sys/devices/system/cpu/cpu*/core_ctl; do
-	[ -w "$c/min_cpus" ] && [ -r "$c/max_cpus" ] || continue
-	max_cpus=$(cat "$c/max_cpus" 2>/dev/null || true)
-	[ -n "$max_cpus" ] && echo "$max_cpus" >"$c/min_cpus" 2>/dev/null || true
-done
-
-# Unlock full KGSL GPU clocks (no caps of ours on the GPU).
-if [ -d /sys/class/kgsl/kgsl-3d0 ]; then
-	for pair in \
-		"/sys/class/kgsl/kgsl-3d0/devfreq/governor:performance" \
-		"/sys/class/kgsl/kgsl-3d0/min_pwrlevel:0" \
-		"/sys/class/kgsl/kgsl-3d0/max_pwrlevel:0"; do
-		node=${pair%%:*}
-		want=${pair#*:}
-		[ -w "$node" ] || continue
-		echo "$want" >"$node" 2>/dev/null || true
-	done
-fi
-
-# Drop page cache and compact zram so MemAvailable is maximized before xnuhost mlocks guest RAM.
+# Drop page cache and compact zram so MemAvailable is maximized without forcing unsafe clock locks.
 sync 2>/dev/null || true
 echo 3 >/proc/sys/vm/drop_caches 2>/dev/null || true
 if [ -w /sys/block/zram0/compact ]; then
 	echo 1 >/sys/block/zram0/compact 2>/dev/null || true
 fi
 
-ncpu=$(nproc 2>/dev/null || grep -c '^processor' /proc/cpuinfo 2>/dev/null || echo 8)
-case "$ncpu" in ''|*[!0-9]*|0) ncpu=8 ;; esac
-
 rm -f "$SESSION_DIR/xnuhost.pid" "$SESSION_DIR/ready"
 if [ -f "$XNUHOST_LOG" ]; then
 	mv -f "$XNUHOST_LOG" "$LOG_DIR/xnuhost.prev.log" 2>/dev/null || true
 fi
 
-set -- \
-	--image "$STAGE/image" \
-	--data "$STAGE/data" \
-	--session "$SESSION_DIR" \
-	--runtime "$STAGE/runtime" \
-	--display drm \
-	--cpus "$ncpu" \
-	--mode takeover \
-	--set ram-session-reserve=256M
-
-# Pass staged a64-patch-table.bin via xnuhost's `a64-table` key unless xnuhost.conf sets it.
-if [ -f "$A64_TABLE" ]; then
-	if ! [ -f "$CONF_FILE" ] || ! grep -Eq '^[[:space:]]*a64-table[[:space:]]*=' "$CONF_FILE"; then
-		set -- "$@" --set "a64-table=$A64_TABLE"
+if [ "$engine" = "ikernel" ]; then
+	set -- \
+		--mode ikernel \
+		--runtime "$STAGE/runtime" \
+		--data "$DATA_DIR" \
+		--session "$SESSION_DIR" \
+		--display drm \
+		--set session-mode=takeover \
+		--set hw-backend=auto \
+		--set hw-backend-fallback=1 \
+		--set "ikernel-root=$ikernel_root" \
+		--set ram-session-reserve=256M
+else
+	ncpu=$(nproc 2>/dev/null || grep -c '^processor' /proc/cpuinfo 2>/dev/null || echo 8)
+	case "$ncpu" in ''|*[!0-9]*|0) ncpu=8 ;; esac
+	set -- \
+		--image "$STAGE/image" \
+		--data "$DATA_DIR" \
+		--session "$SESSION_DIR" \
+		--runtime "$STAGE/runtime" \
+		--display drm \
+		--cpus "$ncpu" \
+		--mode takeover \
+		--set hw-backend=auto \
+		--set hw-backend-fallback=1 \
+		--set ram-session-reserve=256M
+	if [ -f "$A64_TABLE" ]; then
+		if ! [ -f "$CONF_FILE" ] || ! grep -Eq '^[[:space:]]*a64-table[[:space:]]*=' "$CONF_FILE"; then
+			set -- "$@" --set "a64-table=$A64_TABLE"
+		fi
 	fi
 fi
 
@@ -195,7 +267,7 @@ if [ -f "$CONF_FILE" ]; then
 	set -- "$@" --config "$CONF_FILE"
 fi
 
-klog "launching xnuhost (cpus=${ncpu}, display=drm, mode=takeover, log=${XNUHOST_LOG})"
+klog "launching xnuhost (engine=${engine}, display=drm, hw-backend=auto, log=${XNUHOST_LOG})"
 log_line "argv: $XNUHOST_BIN $*"
 
 if "$XNUHOST_BIN" "$@" </dev/null >"$XNUHOST_LOG" 2>&1; then
@@ -204,5 +276,5 @@ else
 	rc=$?
 fi
 
-klog "xnuhost exited (rc=${rc}); adbd remains active for diagnostics"
+klog "xnuhost exited (engine=${engine}, rc=${rc}); adbd remains active for diagnostics"
 exit "$rc"

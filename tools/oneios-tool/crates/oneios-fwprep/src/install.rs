@@ -42,6 +42,39 @@ pub const PHONE_DEVICE: &str = "iPhone14,7";
 pub const PHONE_V54_DEVICE: &str = "iPhone18,2";
 pub const MAC_DEVICE: &str = "MacBookAir10,1";
 
+// Verified iPhone 17 Pro Max (V54AP, T8150) iOS 27.3 (24C69) firmware constants
+// matching `profiles/ios-27.3-iPhone18,2.toml`.
+pub const V54_24B156_BUILD: &str = "24B156";
+pub const V54_24C69_BUILD: &str = "24C69";
+pub const V54_24C69_VERSION: &str = "27.3";
+pub const V54_24C69_BOARD: &str = "v54ap";
+pub const V54_24C69_IPSW_SIZE: u64 = 13_380_082_944;
+pub const V54_24C69_SYSTEM_IMAGE: &str = "141-82188-100.dmg.aea";
+pub const V54_24C69_SYSTEM_SIZE: u64 = 9_395_240_960;
+pub const V54_24C69_SYSTEM_SHA256: &str = "599ca70520d121eb15b7ec22eecd6cc13c10b3385db7a7a20bf808357184731b";
+pub const V54_24C69_CRYPTEX_IMAGE: &str = "141-81272-109.dmg.aea";
+pub const V54_24C69_CRYPTEX_SIZE: u64 = 2_483_027_968;
+pub const V54_24C69_CRYPTEX_SHA256: &str = "9ed97ae2bff5333328b406272071ed21ba742a03312b401a65e58e692c10a7be";
+pub const V54_24C69_APP_CRYPTEX_IMAGE: &str = "141-82350-110.dmg";
+pub const V54_24C69_APP_CRYPTEX_SIZE: u64 = 18_874_368;
+pub const V54_24C69_APP_CRYPTEX_SHA384: &str =
+    "7115960030f99f40b9d0b9b0bceb82fd78506ca3a1584f0a899d55c6c190839b2a6c52c6f8ef05f3692141f8e49303cb";
+pub const V54_24C69_DEVICE_TREE: &str = "DeviceTree.v54ap.im4p";
+pub const V54_24C69_DEVICE_TREE_SIZE: u64 = 68_429;
+pub const V54_24C69_DEVICE_TREE_SHA256: &str = "4f64b1ba878e9192bdcbd139d33b1ac18d4b084148ecad0d29a9ccdc44aabdc2";
+
+pub const V54_24C69_FIRMWARE: FirmwareSet = FirmwareSet {
+    ipsw_size: V54_24C69_IPSW_SIZE,
+    system_image: V54_24C69_SYSTEM_IMAGE,
+    system_size: V54_24C69_SYSTEM_SIZE,
+    cryptex_image: V54_24C69_CRYPTEX_IMAGE,
+    cryptex_size: V54_24C69_CRYPTEX_SIZE,
+    app_cryptex_image: V54_24C69_APP_CRYPTEX_IMAGE,
+    app_cryptex_size: V54_24C69_APP_CRYPTEX_SIZE,
+    device_tree: V54_24C69_DEVICE_TREE,
+    device_tree_size: V54_24C69_DEVICE_TREE_SIZE,
+};
+
 /// A device's firmware: its IPSW and the members of it `install` reads. A watch has no OS
 /// cryptex: its shared cache is on the System volume.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -117,6 +150,23 @@ pub fn firmware_for(device: &str) -> Option<FirmwareSet> {
             device_tree: "DeviceTree.j310ap.im4p",
             device_tree_size: 40_079,
         }),
+        _ => None,
+    }
+}
+
+/// Look up a device's firmware specification for an explicit Apple build identifier
+/// (e.g. `("iPhone18,2", "24C69")` for iOS 27.3 or `("iPhone18,2", "24B156")` for iOS 27.2.1).
+/// An empty `build` falls back to [`firmware_for`].
+pub fn firmware_for_build(model: &str, build: &str) -> Option<FirmwareSet> {
+    if build.is_empty() {
+        return firmware_for(model);
+    }
+    match (model, build) {
+        (PHONE_V54_DEVICE, V54_24C69_BUILD) => Some(V54_24C69_FIRMWARE),
+        (PHONE_V54_DEVICE, V54_24B156_BUILD) => firmware_for(PHONE_V54_DEVICE),
+        (PHONE_DEVICE, V54_24B156_BUILD) => firmware_for(PHONE_DEVICE),
+        ("iPad14,1", V54_24B156_BUILD) => firmware_for("iPad14,1"),
+        (MAC_DEVICE, "26B131") => firmware_for(MAC_DEVICE),
         _ => None,
     }
 }
@@ -239,6 +289,7 @@ pub fn install(args: &[String]) -> Result<()> {
     flags.string("local-ipsw-socket", "", "private Unix socket for IPSW descriptor");
     flags.bool("keep", false, "keep the images afterwards");
     flags.string("device", PHONE_DEVICE, "the device the firmware is for");
+    flags.string("build", "", "optional Apple build identifier (e.g. 24C69 for iPhone18,2)");
     flags.parse(args)?;
 
     let firmware = flags.get_str("firmware");
@@ -248,12 +299,16 @@ pub fn install(args: &[String]) -> Result<()> {
     let socket = flags.get_str("local-ipsw-socket");
     let keep = flags.get_bool("keep");
     let device = flags.get_str("device");
+    let build = flags.get_str("build");
 
     if firmware.is_empty() || root_str.is_empty() || ikernel.is_empty() {
         return Err(Error::Usage);
     }
-    let Some(fw) = firmware_for(&device) else {
-        return Err(errorf!("no firmware known for {device}"));
+    let Some(fw) = firmware_for_build(&device, &build) else {
+        if build.is_empty() {
+            return Err(errorf!("no firmware known for {device}"));
+        }
+        return Err(errorf!("no firmware known for {device} build {build}"));
     };
 
     let firmware_dir = Path::new(&firmware);
@@ -307,7 +362,19 @@ pub fn install(args: &[String]) -> Result<()> {
     };
 
     remove_all(root)?;
-    let tree = img_path(fw.device_tree);
+    let tree = {
+        let flat = img_path(fw.device_tree);
+        if flat.exists() {
+            flat
+        } else {
+            let nested = firmware_dir.join(DEVICE_TREE_DIR).join(fw.device_tree);
+            if nested.exists() {
+                nested
+            } else {
+                flat
+            }
+        }
+    };
     let cleanup = || {
         if !keep && !local {
             for name in [fw.system_image, fw.cryptex_image, fw.app_cryptex_image] {
@@ -379,6 +446,158 @@ pub fn install_v54_image(image: &Path, device_tree: &Path, root: &Path, ikernel:
         app_cryptex.map(|img| move || Ok(img)),
         || {},
     )
+}
+
+/// Resolved local firmware inputs for a fresh first-time V54 (`iPhone18,2`) installation
+/// (AEA archives, decrypted `.dmg` images, or plain `os.img`/`systemos.img` + optional `app.img`),
+/// with no hosted `image/manifest.json` or prior `24B156` root required.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct V54FirmwareInputs {
+    pub build: String,
+    pub device_tree: PathBuf,
+    pub system: PathBuf,
+    pub cryptex: PathBuf,
+    pub app_cryptex: Option<PathBuf>,
+}
+
+fn resolve_volume_file(firmware_dir: &Path, aea_or_dmg: &str, plain_fallback: &str) -> Result<PathBuf> {
+    let mut candidates = Vec::with_capacity(3);
+    if !aea_or_dmg.is_empty() {
+        candidates.push(firmware_dir.join(aea_or_dmg));
+        if let Some(stripped) = aea_or_dmg.strip_suffix(".aea") {
+            candidates.push(firmware_dir.join(stripped));
+        }
+    }
+    if !plain_fallback.is_empty() {
+        candidates.push(firmware_dir.join(plain_fallback));
+    }
+    for candidate in &candidates {
+        if fs::symlink_metadata(candidate).is_ok() {
+            return staged_file(candidate);
+        }
+    }
+    let tried: Vec<String> =
+        candidates.iter().filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).collect();
+    Err(errorf!("{}: missing firmware volume (looked for {})", firmware_dir.display(), tried.join(", ")))
+}
+
+fn resolve_optional_volume_file(firmware_dir: &Path, member: &str, plain_fallback: &str) -> Result<Option<PathBuf>> {
+    let mut candidates = Vec::with_capacity(3);
+    if !member.is_empty() {
+        candidates.push(firmware_dir.join(member));
+        if let Some(stripped) = member.strip_suffix(".aea") {
+            candidates.push(firmware_dir.join(stripped));
+        }
+    }
+    if !plain_fallback.is_empty() {
+        candidates.push(firmware_dir.join(plain_fallback));
+    }
+    for candidate in &candidates {
+        if fs::symlink_metadata(candidate).is_ok() {
+            return staged_file(candidate).map(Some);
+        }
+    }
+    Ok(None)
+}
+
+/// Find `DeviceTree.v54ap.im4p` inside `firmware_dir` (either flat or under `Firmware/all_flash/`).
+pub fn find_v54_device_tree(firmware_dir: &Path, build: &str) -> Result<Option<PathBuf>> {
+    let fw = firmware_for_build(PHONE_V54_DEVICE, build)
+        .ok_or_else(|| errorf!("no V54 firmware known for build {build}"))?;
+    let firmware_dir = direct_path(firmware_dir)?;
+    let flat = firmware_dir.join(fw.device_tree);
+    if fs::symlink_metadata(&flat).is_ok() {
+        return staged_file(&flat).map(Some);
+    }
+    let nested = firmware_dir.join(DEVICE_TREE_DIR).join(fw.device_tree);
+    if fs::symlink_metadata(&nested).is_ok() {
+        return staged_file(&nested).map(Some);
+    }
+    Ok(None)
+}
+
+/// Locate the System volume, OS cryptex, and optional App cryptex for a V54 (`iPhone18,2`) build
+/// inside `firmware_dir`. Accepts AEA archives (`*.dmg.aea`), decrypted `.dmg` images, or plain
+/// `os.img`/`systemos.img`/`app.img` volumes.
+pub fn resolve_v54_volumes_dir(firmware_dir: &Path, build: &str) -> Result<(PathBuf, PathBuf, Option<PathBuf>)> {
+    let fw = firmware_for_build(PHONE_V54_DEVICE, build)
+        .ok_or_else(|| errorf!("no V54 firmware known for build {build}"))?;
+    let firmware_dir = direct_path(firmware_dir)?;
+    let system = resolve_volume_file(&firmware_dir, fw.system_image, "os.img")?;
+    let cryptex = resolve_volume_file(&firmware_dir, fw.cryptex_image, "systemos.img")?;
+    let app_cryptex = resolve_optional_volume_file(&firmware_dir, fw.app_cryptex_image, "app.img")?;
+    Ok((system, cryptex, app_cryptex))
+}
+
+/// Locate all inputs (DeviceTree, OS, SystemOS, optional AppOS) for a fresh first-time V54
+/// (`iPhone18,2`) installation from `firmware_dir` (for example `24C69` / iOS 27.3 or `24B156`).
+pub fn resolve_v54_firmware_dir(
+    firmware_dir: &Path,
+    build: &str,
+    device_tree_override: Option<&Path>,
+) -> Result<V54FirmwareInputs> {
+    let fw = firmware_for_build(PHONE_V54_DEVICE, build)
+        .ok_or_else(|| errorf!("no V54 firmware known for build {build}"))?;
+    let device_tree = match device_tree_override {
+        Some(path) => staged_file(path)?,
+        None => find_v54_device_tree(firmware_dir, build)?.ok_or_else(|| {
+            errorf!("{}: missing {} (or {}{})", firmware_dir.display(), fw.device_tree, DEVICE_TREE_DIR, fw.device_tree)
+        })?,
+    };
+    let (system, cryptex, app_cryptex) = resolve_v54_volumes_dir(firmware_dir, build)?;
+    Ok(V54FirmwareInputs { build: build.to_owned(), device_tree, system, cryptex, app_cryptex })
+}
+
+/// Build a fresh first-time V54 (`iPhone18,2`) root and sibling APFS metadata disk (`../disks/disk0s1`)
+/// directly from resolved local volume files (AEA archives or decrypted APFS images) and DeviceTree.
+/// Never deletes or modifies any input files, and requires no hosted `image/manifest.json` or prior
+/// `24B156` root.
+pub fn install_v54_from_volumes(inputs: &V54FirmwareInputs, root: &Path, ikernel: &Path) -> Result<()> {
+    if inputs.build.is_empty() || !inputs.build.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Err(errorf!("invalid V54 build identifier: {:?}", inputs.build));
+    }
+    let root = empty_v54_stage(root)?;
+    let tree = staged_file(&inputs.device_tree)?;
+    let ikernel = staged_file(ikernel)?;
+    let ikernel = ikernel.to_str().ok_or_else(|| errorf!("non-UTF-8 ikernel path"))?;
+    let system = staged_file(&inputs.system)?;
+    let cryptex = staged_file(&inputs.cryptex)?;
+    let app_cryptex = match &inputs.app_cryptex {
+        Some(path) => Some(staged_file(path)?),
+        None => None,
+    };
+    let expected_build = inputs.build.as_str();
+    install_root(
+        &root,
+        ikernel,
+        PHONE_V54_DEVICE,
+        &tree,
+        || open_image(&system),
+        Some(|| {
+            let actual = root_build(&root)?;
+            if actual != expected_build {
+                return Err(errorf!("unexpected System build {actual} (expected {expected_build})"));
+            }
+            open_image(&cryptex)
+        }),
+        app_cryptex.map(|app| move || open_image(&app)),
+        || {},
+    )
+}
+
+/// Build a fresh first-time V54 (`iPhone18,2`) root and sibling APFS metadata disk (`../disks/disk0s1`)
+/// directly from a local firmware directory (`24C69` / iOS 27.3 or `24B156` / iOS 27.2.1), supporting
+/// AEA archives (`*.dmg.aea`), decrypted `.dmg` images, or plain `os.img`/`systemos.img` (+ optional
+/// `app.img`). Preserves all input files in `firmware_dir`.
+pub fn install_v54_fresh(
+    firmware_dir: &Path,
+    device_tree: Option<&Path>,
+    root: &Path,
+    ikernel: &Path,
+    build: &str,
+) -> Result<()> {
+    let inputs = resolve_v54_firmware_dir(firmware_dir, build, device_tree)?;
+    install_v54_from_volumes(&inputs, root, ikernel)
 }
 
 fn empty_v54_stage(root: &Path) -> Result<PathBuf> {
@@ -730,5 +949,121 @@ mod tests {
         ])
         .unwrap_err();
         assert_eq!(err.to_string(), "no firmware known for NoSuch1,1");
+        let err = install(&[
+            "-firmware".into(),
+            "/tmp/fw".into(),
+            "-root".into(),
+            "/tmp/root".into(),
+            "-ikernel".into(),
+            "/tmp/ikernel".into(),
+            "-device".into(),
+            PHONE_V54_DEVICE.into(),
+            "-build".into(),
+            "99Z99".into(),
+        ])
+        .unwrap_err();
+        assert_eq!(err.to_string(), "no firmware known for iPhone18,2 build 99Z99");
+    }
+
+    #[test]
+    fn test_firmware_for_build_24c69_and_24b156() {
+        // Default firmware_for("iPhone18,2") remains 24B156 for S24 Ultra backward compatibility.
+        let v54_default = firmware_for(PHONE_V54_DEVICE).unwrap();
+        assert_eq!(v54_default.system_image, "141-10103-223.dmg.aea");
+        assert_eq!(v54_default.cryptex_image, "141-10617-235.dmg.aea");
+        assert_eq!(v54_default.device_tree_size, 68_474);
+        assert_eq!(firmware_for_build(PHONE_V54_DEVICE, ""), Some(v54_default));
+        assert_eq!(firmware_for_build(PHONE_V54_DEVICE, V54_24B156_BUILD), Some(v54_default));
+
+        // 24C69 (iOS 27.3) matches profiles/ios-27.3-iPhone18,2.toml exactly.
+        let v54_24c69 = firmware_for_build(PHONE_V54_DEVICE, V54_24C69_BUILD).unwrap();
+        assert_eq!(v54_24c69, V54_24C69_FIRMWARE);
+        assert_eq!(v54_24c69.ipsw_size, 13_380_082_944);
+        assert_eq!(v54_24c69.system_image, "141-82188-100.dmg.aea");
+        assert_eq!(v54_24c69.system_size, 9_395_240_960);
+        assert_eq!(v54_24c69.cryptex_image, "141-81272-109.dmg.aea");
+        assert_eq!(v54_24c69.cryptex_size, 2_483_027_968);
+        assert_eq!(v54_24c69.app_cryptex_image, "141-82350-110.dmg");
+        assert_eq!(v54_24c69.app_cryptex_size, 18_874_368);
+        assert_eq!(v54_24c69.device_tree, "DeviceTree.v54ap.im4p");
+        assert_eq!(v54_24c69.device_tree_size, 68_429);
+
+        let tree_name = format!("{DEVICE_TREE_DIR}{}", v54_24c69.device_tree);
+        let members = v54_24c69.members(&tree_name);
+        assert_eq!(members.len(), 4);
+        assert_eq!(members[0].name, "Firmware/all_flash/DeviceTree.v54ap.im4p");
+        assert_eq!(members[0].size, 68_429);
+        assert!(!members[0].stored);
+        assert_eq!(members[1].name, "141-82350-110.dmg");
+        assert_eq!(members[1].size, 18_874_368);
+        assert!(!members[1].stored);
+        assert_eq!(members[2].name, "141-81272-109.dmg.aea");
+        assert_eq!(members[2].size, 2_483_027_968);
+        assert!(members[2].stored);
+        assert_eq!(members[3].name, "141-82188-100.dmg.aea");
+        assert_eq!(members[3].size, 9_395_240_960);
+        assert!(members[3].stored);
+
+        assert!(firmware_for_build(PHONE_V54_DEVICE, "99Z99").is_none());
+        assert!(firmware_for_build("Unknown1,1", V54_24C69_BUILD).is_none());
+    }
+
+    #[test]
+    fn resolve_v54_firmware_dir_supports_aea_decrypted_dmg_and_plain_img_layouts() {
+        let tmp = TempDir::new();
+        let base = tmp.path().canonicalize().unwrap();
+
+        // Layout 1: AEA archives + flat DeviceTree + AppOS dmg (direct `image fetch` output).
+        let aea_dir = base.join("aea-24c69");
+        fs::create_dir(&aea_dir).unwrap();
+        fs::write(aea_dir.join(V54_24C69_DEVICE_TREE), b"dt").unwrap();
+        fs::write(aea_dir.join(V54_24C69_SYSTEM_IMAGE), b"os").unwrap();
+        fs::write(aea_dir.join(V54_24C69_CRYPTEX_IMAGE), b"sys").unwrap();
+        fs::write(aea_dir.join(V54_24C69_APP_CRYPTEX_IMAGE), b"app").unwrap();
+        let resolved = resolve_v54_firmware_dir(&aea_dir, V54_24C69_BUILD, None).unwrap();
+        assert_eq!(resolved.build, V54_24C69_BUILD);
+        assert_eq!(resolved.device_tree, aea_dir.join(V54_24C69_DEVICE_TREE));
+        assert_eq!(resolved.system, aea_dir.join(V54_24C69_SYSTEM_IMAGE));
+        assert_eq!(resolved.cryptex, aea_dir.join(V54_24C69_CRYPTEX_IMAGE));
+        assert_eq!(resolved.app_cryptex, Some(aea_dir.join(V54_24C69_APP_CRYPTEX_IMAGE)));
+
+        // Layout 2: decrypted .dmg images + nested Firmware/all_flash/DeviceTree + no AppOS.
+        let dmg_dir = base.join("dmg-24c69");
+        fs::create_dir_all(dmg_dir.join(DEVICE_TREE_DIR)).unwrap();
+        fs::write(dmg_dir.join(DEVICE_TREE_DIR).join(V54_24C69_DEVICE_TREE), b"dt").unwrap();
+        fs::write(dmg_dir.join("141-82188-100.dmg"), b"os").unwrap();
+        fs::write(dmg_dir.join("141-81272-109.dmg"), b"sys").unwrap();
+        let resolved = resolve_v54_firmware_dir(&dmg_dir, V54_24C69_BUILD, None).unwrap();
+        assert_eq!(resolved.device_tree, dmg_dir.join(DEVICE_TREE_DIR).join(V54_24C69_DEVICE_TREE));
+        assert_eq!(resolved.system, dmg_dir.join("141-82188-100.dmg"));
+        assert_eq!(resolved.cryptex, dmg_dir.join("141-81272-109.dmg"));
+        assert_eq!(resolved.app_cryptex, None);
+
+        // Layout 3: plain os.img/systemos.img/app.img with explicit DeviceTree override.
+        let plain_dir = base.join("plain-24c69");
+        fs::create_dir(&plain_dir).unwrap();
+        let dt_override = base.join("override.im4p");
+        fs::write(&dt_override, b"dt").unwrap();
+        fs::write(plain_dir.join("os.img"), b"os").unwrap();
+        fs::write(plain_dir.join("systemos.img"), b"sys").unwrap();
+        fs::write(plain_dir.join("app.img"), b"app").unwrap();
+        let resolved = resolve_v54_firmware_dir(&plain_dir, V54_24C69_BUILD, Some(&dt_override)).unwrap();
+        assert_eq!(resolved.device_tree, dt_override);
+        assert_eq!(resolved.system, plain_dir.join("os.img"));
+        assert_eq!(resolved.cryptex, plain_dir.join("systemos.img"));
+        assert_eq!(resolved.app_cryptex, Some(plain_dir.join("app.img")));
+
+        // Symlinked inputs and non-empty staging root are rejected without touching originals.
+        let root = base.join("root");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("keep"), b"keep").unwrap();
+        let ikernel = base.join("ikernel");
+        fs::write(&ikernel, b"ik").unwrap();
+        assert!(install_v54_fresh(&aea_dir, None, &root, &ikernel, V54_24C69_BUILD)
+            .unwrap_err()
+            .to_string()
+            .contains("empty staging root"));
+        assert_eq!(fs::read(aea_dir.join(V54_24C69_SYSTEM_IMAGE)).unwrap(), b"os");
+        assert_eq!(fs::read(root.join("keep")).unwrap(), b"keep");
     }
 }

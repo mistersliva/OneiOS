@@ -45,6 +45,7 @@ oneios-ios = { path = "crates/oneios-ios" }
 oneios-conf = { path = "crates/oneios-conf" }
 oneios-a64 = { path = "crates/oneios-a64" }
 oneios-corefp = { path = "crates/oneios-corefp" }
+oneios-gsi = { path = "crates/oneios-gsi" }
 # xnuhost's switch catalog (runtime/switches, a member of runtime/'s workspace): one list for xnuhost and `switches`/`conf`
 oneios-switches = { path = "../../runtime/switches" }
 # The XNU loader's Apple device tree codec: `build gunyah adt` edits the native-VM kernel's ADT with it
