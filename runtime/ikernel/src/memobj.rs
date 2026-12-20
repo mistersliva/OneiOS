@@ -160,6 +160,7 @@ struct Table {
     collect_owner_pid: i32,           // the process scanning now, 0 none
     collect_token: u64,
     collect_started_ns: i64,
+    collector: AtomicU32, // shared futex: 0 inline, 1 idle, 2 requested or collecting
     remote_cursor: u64,
     remote_hint: i32,
     entries: [Entry; kEntries],
@@ -1229,20 +1230,65 @@ fn new_backing(len: u64, index: &mut c_int, immutable: bool, ledger: Ledger) -> 
 }
 
 /// A new entry and an fd of its file, -1 with errno where there is none.
+fn threshold_collect() {
+    if !collect_due() {
+        return;
+    }
+    let token = claim_collect();
+    if token != 0 {
+        reclaim_dead_remote();
+        collect(token);
+    }
+}
+
+// One host thread in the first process handles requests from all forked guests.
+// Keep the request set throughout the scan so a burst of allocations coalesces.
+extern "C" fn collector_main(_: *mut c_void) -> *mut c_void {
+    let state = &counters().collector;
+    loop {
+        if state.load(Ordering::Acquire) == 2 {
+            threshold_collect();
+            state.store(1, Ordering::Release);
+        } else {
+            shm::wait(state, 1, -1, None);
+        }
+    }
+}
+
+pub fn start_collector() {
+    let state = &counters().collector;
+    if state.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        return;
+    }
+    let mut thread = 0;
+    if crate::signals::create_host_thread(&mut thread, ptr::null(), collector_main, ptr::null_mut()) != 0 {
+        state.store(0, Ordering::Release);
+    }
+}
+
+fn request_collection() {
+    if !collect_due() {
+        return;
+    }
+    let state = &counters().collector;
+    match state.compare_exchange(1, 2, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => shm::futex_wake_one(state),
+        Err(0) => threshold_collect(),
+        Err(_) => (),
+    }
+}
+
 fn new_file(len: u64, index: &mut c_int, immutable: bool, reserved: bool, ledger: Ledger) -> c_int {
     // Resolve the creator before taking the memory-object lock. IPC can call
     // port_gone while holding its own lock.
     let charged_pid = if ledger == Ledger::kNone { 0 } else { ipc::pid_of_task(ipc::current_task()) };
-    if collect_due() {
-        reclaim_dead_remote();
-        let token = claim_collect();
-        if token != 0 {
-            collect(token);
-        }
-    }
+    // Reading every guest's /proc/maps can take hundreds of milliseconds.
+    // Only table exhaustion or storage pressure needs synchronous reclamation.
+    request_collection();
     let mut idx: c_int = -1;
     for pass in 0..2 {
         if pass == 1 {
+            reclaim_dead_remote();
             collect(0);
         }
         let _h = shm::Hold::new(table_lock());
@@ -4155,6 +4201,31 @@ mod tests {
         assert_eq!(map_entry(object(name), &mut there, 0, 0, 1, 0, false, 3), 0);
         let seen: Vec<u32> = (0..16).map(|i| at(there + i * page).load(Ordering::Relaxed)).collect();
         assert_eq!(seen, [0, 0, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 15]);
+        scratch_gone();
+    }
+
+    #[test]
+    fn threshold_requests_coalesce_without_scanning_on_allocating_thread() {
+        if !alone("threshold_requests_coalesce_without_scanning_on_allocating_thread") {
+            return;
+        }
+        let (big, fd) = backing(kDeadBytesCollectStep as u64);
+        // SAFETY: the test owns fd.
+        unsafe { libc::close(fd) };
+        port_gone(big as u64);
+        let state = &counters().collector;
+        state.store(1, Ordering::Release);
+        let (next, fd) = backing(vm::kPage);
+        unsafe { libc::close(fd) };
+        assert_ne!(big, next);
+        assert_eq!(state.load(Ordering::Acquire), 2);
+        request_collection();
+        assert!(live(big));
+        assert_eq!(state.load(Ordering::Acquire), 2);
+        threshold_collect();
+        assert!(!live(big));
+        assert!(live(next));
+        discard_new_entry(next);
         scratch_gone();
     }
 

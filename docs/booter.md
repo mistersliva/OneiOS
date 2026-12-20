@@ -2766,6 +2766,13 @@ When `HWCAP_FPHP` is missing, the same page rewriter replaces half-to-integer an
 register moves with ARMv8.0 lane-zero moves. The reverse integer-to-half direction still uses
 the emulator to mask the high bits. The startup line `isa_compat:` lists the detected gaps.
 
+On phone boots a host thread in launchd handles threshold-based memory-object
+collection for all guest processes. A shared futex coalesces requests while
+the worker checks mappings. This keeps a scan of every guest process's maps
+out of ordinary shared-buffer allocations. Entry generation and port checks
+still guard reclamation. Exhaustion still triggers an immediate synchronous
+scan, and startup falls back to inline collection if thread creation fails.
+
 The loader reserves nearby atomic and RCpc2 stubs after mapping every Mach-O segment.
 It serializes publication with page replacement and fork so a child inherits both the branch
 and its target. Only equivalent loader rewrites survive shared-cache reuse. Guest writes

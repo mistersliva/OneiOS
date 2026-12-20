@@ -554,6 +554,9 @@ mod main_cpp {
             vm::reserve_all();
             install_signal_handlers();
             install_seccomp();
+            if first_pid == 1 && identity::phone() {
+                memobj::start_collector();
+            }
             let mut gargv: [*const c_char; 64] = [null(); 64];
             let mut gargc = 0usize;
             let mut k = i;
