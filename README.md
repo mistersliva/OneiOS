@@ -95,7 +95,7 @@ Check the **model number and chipset**, not just the phone name. A device profil
 | [Galaxy A56](docs/a56.md) (`SM-A566E`, Exynos 1580) | 16.5 | Experimental. Reached past the Lock Screen with touch on v0.1.24; stability is still limited. |
 | [Galaxy A55](docs/a55.md) (`SM-A556E`, Exynos 1480) | 16.5 | Experimental. A fork reached SpringBoard. The merged build tries Xclipse 3D by default (`gpu=auto`) and falls back to 2D; it still needs an on-device retest. |
 | [Galaxy A35](docs/a35.md) (`SM-A356B`, Exynos 1380) | 16.5 | Experimental hosted-only 2D. A fork reached the lock screen; touch and return to One UI remain unverified. |
-| [Xiaomi Mi A3](docs/laurel-sprout.md) (`laurel_sprout`) | 27.0.1, 27.2.1 | Experimental standalone Treble port. First frames on both versions; Metal acceleration verified on 27.2.1. Lock Screen and a responsive UI remain unverified. |
+| [Xiaomi Mi A3](docs/laurel-sprout.md) (`laurel_sprout`) | 27.0.1, 27.2.1, 27.3 | The flashed 27.3 GSI reached the Lock Screen and Home Screen with accelerated Turnip. Experimental. Frame pacing and hard resets remain under investigation. |
 | [Galaxy S26 Exynos](profiles/host-galaxy-s26-exynos-s5e9965.toml) (`m1s`, Exynos 2600) | 27 target | Profile only. Defaults to 2D; no hardware boot confirmed. |
 | [Galaxy S23](docs/s23.md) (`SM-S911B`) | 27 target | Profile only (`SM-S911`, SM8550 / Adreno 740). No hardware boot confirmed; Metal acceleration via Turnip/KGSL targeted. |
 | Galaxy S23+ / S23 Ultra (`SM-S916*`, `SM-S918*`, SM8550) | 27 target | Experimental profile only (Adreno 740, `hw-backend-haptics=treble`). No hardware boot confirmed. |

@@ -50,6 +50,10 @@ The S24 Ultra [24C69 Home Screen result](../../../docs/native-runtime.md#staged-
 on 2026-12-16 used native iKernel. The hosted XNU kernel, image profile
 and boot results in this section are unchanged.
 
+The [Mi A3 24C69 boot](../../../docs/laurel-sprout.md) also used native iKernel on
+a flashed Treble GSI. On 2026-12-21 the owner confirmed the Lock Screen and
+swiped through to the Home Screen using the uncompressed Turnip preset.
+
 Seen on 2026-11-11 with series 0001-0015 and a collection from `kernel/prelink` (277 original kernel functions still
 on the panic stub). In order, with the console in xnuhost's log:
 

@@ -1,5 +1,63 @@
 # Xiaomi Mi A3 (`laurel_sprout`, Qualcomm SM6125) — Project Treble Bring-Up
 
+## Flashed iOS 27.3 GSI (2026-12-21)
+
+The test phone ran the standalone GSI from `_b`. Android remained bootable on `_a`.
+The encrypted data volume held the iDroid-based iKernel runtime and the prepared
+24C69 root. Hardware capabilities select instruction replacements on demand.
+The older hosted XNU tables described below are unnecessary on this path.
+
+The ARMv8.0 fixes covered concurrent stub publication, forked launchers and FP16
+instructions in SpringBoard and iconservicesagent. On the Adreno 610 with staged
+Turnip and system-memory rendering, backboardd reported `First boot is finished`,
+`explicitlyDismissed:YES finishedStartup:YES` and `systemShellDidFinishLaunching`
+for SpringBoard. Setup Assistant then requested the initial language flow.
+The display used direct Vulkan scanout at 720x1560 on a 60 Hz panel.
+The phone reset with `TZ-xpu-uio` about 146 seconds after iKernel started.
+The console had no final GPU fault or OOM panic. The next boot stopped at
+`GSI held after TZ-xpu-uio reset` with root ADB available.
+
+The setup domain contained only `lastPrepareLaunchSentinel`. On the stopped guest,
+`oneios-tool phone ikernel repair-setup-seed --allow-treble` saved the original and
+restored the same setup defaults used by iDroid firmware preparation. The next boot
+confirmed `isa_compat` with `plain_forms on demand`, SpringBoard scheduling and
+`scanout: first flip committed` 29 seconds after iKernel started. Another reset
+occurred during icon rendering. The restored keys survived.
+
+With `phone gsi service start --turnip-sysmem-once` the host reported
+`TU_DEBUG=sysmem,noubwc`. The first flip came 27.47 seconds after iKernel started.
+Backboardd dismissed the boot overlay, and powerd reported `SB Lock State 1` then
+`SB Lock State 0`. The owner saw the Lock Screen and unlocked to the Home Screen.
+Two 15-second drag tests at 120 input events/s averaged 28.41 and 9.88 FPS across
+complete scanout windows. Neither recorded a dropped frame or release wait.
+The session was stopped manually after more than six minutes. Earlier resets
+remain unexplained.
+
+The first Home Screen clipped both outer columns. The 720x1560 panel reported
+283 PPI. The host selected 2x but the guest recorded `720x1560@3`, leaving just
+240x520 points. The Mi A3 now passes iDroid's `--phone-display 720x1560@2`
+alongside the physical `--panel 720x1560@283` for a native 360x780-point layout.
+The owner's second photo showed all four columns and the full dock. The first
+15-second drag at 2x averaged 42.62 FPS. A later drag averaged 18.81 FPS.
+
+The next ordinary service start selected `TU_DEBUG=sysmem,noubwc` by default
+and logged `display: conventional notch, Dynamic Island off`. It reached
+SpringBoard with the native 2x layout. The first 15-second drag averaged
+43.41 FPS. A 30-second run delivered 575 frames in 28.21 seconds of complete
+windows (20.38 FPS), with a 1,145 ms maximum guest SwapEnd gap and no dropped
+presents. A single 60 FPS window does not establish sustained 60 FPS.
+Both icon-state files listed `org.oneios.ControlCenter` first on page 3.
+The staged OneiOS bundle is a system app. No user container was present.
+
+The next runtime moved threshold memory-object collection off allocating
+threads. The 15-second unlock drag averaged 15.62 FPS and the next 30-second
+drag averaged 28.94 FPS. A separate 20-second drag with CPU profiling averaged
+15.42 FPS. Repeated intervals near 3–5 FPS remained. The panel's highest
+reported mode was 60 Hz. These tests used 120 input moves per second and a
+step of six native touch units. Results vary substantially between runs.
+
+## Earlier hosted XNU results
+
 > **Status (2026-11-30): phone-booted (standalone Treble, full CPU + 3,840 MiB locked RAM + `A64T` v1 runtime table).**
 > The stock iOS 27.0.1 (`24A446`, arm64e) image set boots on the Mi A3 in standalone Project Treble mode (Android
 > framework + HWC stopped via `scripts/phone/treble-standalone.sh`) through `non-pac-emu`, the `A64T` v1 runtime patch

@@ -319,7 +319,7 @@ hosted-XNU `A64T` flow has been removed from Treble init, `oneios-tool phone gsi
   `/dev/kgsl-3d0`, supports `--adapt` (`ikernel-gpu-adapt=1` -> `IDROID_VULKAN_ADAPT=1`) for Vulkan 1.1/1.2 vendor
   ICDs via `vulkan_adapt.c`, and uses a `GraphicBufferMapper::getPixelFormatModifier` fallback in `scanout_window`.
 
-### Key iKernel + Treble Runtime Fixes for 27.3 (`24C69`) GSIs (Host-Tested Only, Not Yet Phone-Booted)
+### Key iKernel + Treble Runtime Fixes for 27.3 (`24C69`) GSIs
 
 - **FBE & AIDL Composer Init (`scripts/treble/oneios-treble.rc`, `oneios-treble-init.sh`)**: triggers cleanly on both
   FBE-encrypted (`ro.crypto.state=encrypted`) and unencrypted devices (replacing the old `on nonencrypted`-only hook),
@@ -345,8 +345,18 @@ hosted-XNU `A64T` flow has been removed from Treble init, `oneios-tool phone gsi
   `ThermalAlsLink` in `session-mode=takeover` (standalone GSI and OneOS takeover alike), requesting return and
   latching a 60% CPU ceiling (`uclamp.max = 614`) at >= 55.0 °C battery temperature even when the case is cool or
   another cap is active.
-- **Validation status**: **Host-tested only, not yet phone-booted** on Xiaomi Mi A3 (`laurel_sprout`) or Galaxy S24
-  Ultra (`SM-S928`). All Rust unit and integration test suites pass on the Linux build host; no phone was booted for
-  these iKernel 27.3 Treble non-PAC and GPU/KMS changes. Expected proof lines on first Treble phone boot:
-  `ikernel: cpus=... ram=all`, `ikernel: hw backends: ... treble`, `memory: oom_score_adj ... raised to 0`,
-  `gpu-host: listening on @oneios-ikernel-gpu`, `BootedOSVersion = 24C69`, `guest ready: first frame`.
+- **Mi A3 validation, 2026-12-21.** Flashed slot `_b` with Android retained on `_a`.
+  Treble init verified `os_version=27.3 os_build=24C69` on encrypted data. The updated runtime
+  ran from `/data/local/tmp/oneios/runtime`. The iOS log showed `Successfully spawned runningboardd[26]`
+  after the commpage fix. Turnip and the direct Vulkan window reached `scanout: first flip committed`
+  at 720x1560. A 60 Hz modeset and a first flip alone do not establish interactive frame rate.
+  No S24 Ultra boot was run for these changes.
+- The Mi A3 GSI now defaults to iDroid's uncompressed Turnip preset with a
+  conventional notch. With `ikernel-turnip-uncompressed=0` on slot B, an approved
+  `oneios-tool phone gsi service start --turnip-sysmem-once` requests uncompressed
+  system-memory rendering for one GPU launch in this Linux boot. Check the log for
+  `TU_DEBUG=sysmem,noubwc`. This command leaves bootloader fallback intact.
+- After a `TZ-xpu-uio` reset the standalone runtime holds its first automatic start, leaving
+  ADB available. Inspect `oneios-tool phone gsi service status` and the previous console before
+  retrying with `oneios-tool phone gsi service start`. The Android One splash can remain visible
+  while stopped. See [the Mi A3 boot record](laurel-sprout.md) for the current limits.
