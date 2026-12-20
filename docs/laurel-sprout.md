@@ -56,6 +56,16 @@ drag averaged 28.94 FPS. A separate 20-second drag with CPU profiling averaged
 reported mode was 60 Hz. These tests used 120 input moves per second and a
 step of six native touch units. Results vary substantially between runs.
 
+With the compact 360x780 artwork and fixed 60 Hz framebuffer timing, two
+30-second drags averaged 4.64 and 6.55 FPS. The owner still saw excessive
+vertical space around the icons. One boot with automatic tile selection
+(`TU_DEBUG=noubwc`) averaged 5.16 FPS. The next service start restored
+`TU_DEBUG=sysmem,noubwc` and enabled swap pacing. Backboardd reported
+`systemShellDidFinishLaunching` and powerd recorded the unlock. Two 30-second
+drags averaged 5.24 and 6.69 FPS, with no scanout drops or release waits.
+The longest guest SwapEnd gaps were 1,236 and 905 ms. These comparisons
+include different session ages and do not isolate the cost of each change.
+
 ## Earlier hosted XNU results
 
 > **Status (2026-11-30): phone-booted (standalone Treble, full CPU + 3,840 MiB locked RAM + `A64T` v1 runtime table).**
