@@ -2297,6 +2297,7 @@ pub fn on_unmap(addr: u64, len: u64) {
     if len == 0 {
         return;
     }
+    crate::isa_compat::forget(addr, len);
     let u0 = addr;
     let u1 = addr.wrapping_add(len);
     if !g_ptr().is_null() && u0 < kRemoteHi && u1 > kRemoteLo {
@@ -2389,6 +2390,10 @@ pub fn on_protect(addr: u64, len: u64, new_prot: c_int) {
     if len == 0 {
         return;
     }
+    // write_code restores RX. Stop rewriting as soon as a mapping requests anything else.
+    if new_prot != (PROT_READ | PROT_EXEC) {
+        crate::isa_compat::forget(addr, len);
+    }
     let lo = addr;
     let hi = addr.wrapping_add(len);
     if (new_prot & PROT_READ) == 0 && lo < kRemoteHi && hi > kRemoteLo {
@@ -2475,6 +2480,7 @@ pub fn reset_local() {
     g_cow_count.store(0, Ordering::Relaxed);
     g_completed_lock.store(false, Ordering::Relaxed);
     clear_completed();
+    crate::isa_compat::forget_all();
 }
 
 pub fn reset_lock_after_fork() {
@@ -2482,6 +2488,7 @@ pub fn reset_lock_after_fork() {
     g_local_lock.store(false, Ordering::Relaxed);
     g_completed_lock.store(false, Ordering::Relaxed);
     clear_completed();
+    crate::isa_compat::reset_after_fork();
 }
 
 /// Returns the logical guest protection for `addr` (restoring PROT_WRITE if `addr` is

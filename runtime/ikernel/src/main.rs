@@ -58,6 +58,7 @@ mod memobj;
 mod mig;
 mod pacga;
 mod path;
+mod plain_forms;
 mod proc;
 mod qos;
 mod shm;

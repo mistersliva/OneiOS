@@ -1427,6 +1427,9 @@ fn vm_remap(kind: Kobj, rq: &Request, is_new: bool) -> Result<(u64, c_int, c_int
         memobj::remap(&mut addr, size, mask, flags, src, copy, want, &mut cur, &mut max)
     };
     if kr == 0 {
+        if target_task == here {
+            crate::isa_compat::note_copy(src, addr, size);
+        }
         Ok((addr, cur, max))
     } else {
         Err(kr)

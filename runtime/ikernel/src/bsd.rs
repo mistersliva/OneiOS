@@ -574,7 +574,11 @@ fn do_mmap(a: &[u64]) -> Sys {
         }
         if code {
             if in_file != 0 {
-                loader::rewrite_tpidrro(addr, in_file.min(len) & !3);
+                let bytes = in_file.min(len) & !3;
+                loader::rewrite_tpidrro(addr, bytes);
+                if prot == (PROT_READ | PROT_EXEC) {
+                    crate::isa_compat::note_image(addr, bytes);
+                }
             }
             mprotect(r, len as usize, prot);
         }

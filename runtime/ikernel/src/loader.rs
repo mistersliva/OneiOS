@@ -1549,6 +1549,12 @@ fn map_macho(guest_path: &CStr, filetype: u32, out: &mut Image) -> c_int {
                     unsafe { libc::mprotect(r, mapped as usize, prot) };
                     if fileoff == 0 {
                         mh = vmaddr;
+                        if prot == (libc::PROT_READ | libc::PROT_EXEC) {
+                            // write_code restores permissions a whole guest page at a time.
+                            let note_len =
+                                if mapped == vm::round_down(mapped) { filesize } else { vm::round_down(mapped) };
+                            crate::isa_compat::note_image(vmaddr, note_len);
+                        }
                     }
                 }
                 if vmsize > mapped {
