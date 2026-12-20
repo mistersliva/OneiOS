@@ -69,7 +69,7 @@ pub struct Settings {
     pub swap_release: bool,
     /// ikernel-features=LIST: what ikernel took over from iDroid, `name` on and `-name` off, by commas (docs/booter.md)
     pub features: String,
-    /// ikernel-swap-pacing=1|0 (1): limit compositor lead on the S24 Ultra with the staged GPU driver.
+    /// ikernel-swap-pacing=1|0 (1): limit compositor lead on standalone GSI and S24 Ultra with the staged GPU driver.
     pub swap_pacing: bool,
     /// ikernel-home-grid=1|0 (1): consumed by V54 guest preparation before takeover.
     pub home_grid: bool,

@@ -51,6 +51,12 @@ Turnip driver can choose GMEM or system memory for each pass. This does not
 force tiling or change the persistent preset. Compare a sustained drag's
 guest SwapEnd gaps and KMS intervals with the same input and panel settings.
 
+Standalone GSIs with a staged driver now use the same unfenced SwapBegin
+pacing as the S24 Ultra. It bounds work before rendering when a previous
+frame is still queued. Event-bearing swaps keep their fence handling.
+Compare `SwapBegin` paced and timed-out counts, coalesced swaps and KMS
+intervals. Use `ikernel-swap-pacing=0` to restore unrestricted submission.
+
 **Astronomy.** The native GPU host translates AegirPoster's BGR10_XR_sRGB
 requests (555) to BGR10_XR (554) for texture descriptors, views and render
 attachments before Reims processes them. This keeps the packed XR layout
