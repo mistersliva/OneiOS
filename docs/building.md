@@ -1547,6 +1547,13 @@ The guard has a new PID but no guest. The reader checks the previous iKernel log
 adjacent launch records in `treble-init.log`, then selects trace files modified between the
 interrupted launch and the guard. Logs buffered at reset can be lost.
 
+For a stall on the flashed GSI, identify the host Linux PID with `$T phone procs --seconds 0`.
+Session rows such as `SpringBoard [ikernel]` use the guest name from the process sample.
+Linux limits the name to 15 bytes, so use the PID to distinguish duplicate names.
+Use `$T phone procs --seconds 2` for CPU shares. Each guest's percentage counts its own
+user and system time. The session total excludes children that exit before the second
+reading because their lifetime CPU time cannot be assigned to that interval reliably.
+Replaying a saved `--raw` capture with `--from` applies the same accounting.
 Run `$T phone gsi stacks HOST_PID` for launchd or a direct iKernel child. It shows thread waits
 where available and requests a guest stack dump through the process's SIGPWR handler. Look for
 `ikernel: thread` in `$T phone log` and keep the log private.

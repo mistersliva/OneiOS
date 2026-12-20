@@ -3344,7 +3344,8 @@ here; there, `stand-in` is the only mode, and the GNU tools and perl's setsid ar
 
 `phone procs` answers "what of One UI still runs beside iOS, and what does it cost" (`docs/plan-ios-first-session.md`:
 the plan it is stage 1 of, and what to capture on the phone). Read only, with or without a session; root is needed
-(the phone hides other users' `/proc` entries from the shell user). **Not run on the phone yet.**
+(the phone hides other users' `/proc` entries from the shell user). The native process report
+has been tested on the host by replaying a Mi A3 GSI capture.
 
 ```sh
 oneios-tool phone procs                       # two CPU readings 5 s apart, then the report
@@ -3362,9 +3363,14 @@ oneios-tool phone procs --from procs.raw --sort mem      # the report of a kept 
 # init services: N running of M; zygote stopped, surfaceflinger running, ...
 # Android and the vendor: N processes, by CPU, then anon + swap:
 #     pid   cpu% anon MiB swap MiB  rss MiB  thr  service          command          role
-# the session's own processes:        (xnuhost, the task factory, the helpers, the display helper; iOS's tasks as one line)
+# the session's own processes:        (xnuhost, helpers, individual native guests or grouped hosted tasks)
 # the kernel's threads at 0.1% of a CPU or more (the first 8; --kernel: all):
 ```
+
+For native guests the session table shows the Linux task name from `/proc/PID/stat`,
+for example `SpringBoard [ikernel]`. Linux limits this name to 15 bytes. Use the
+host PID to distinguish processes with the same name. The same formatting applies
+to saved `--raw` captures read with `--from`.
 
 `phone procs --threads PID --seconds 2 --top 10` reports the interval sample from Android
 `top` for one Linux PID. It verifies the process start time on both sides of the read.
@@ -3381,10 +3387,13 @@ The temporary recording is removed when the sampling shell exits.
   written, no signal. No `smaps` or `smaps_rollup`: that read walks a process's page tables under its mmap lock,
   which would stall the maps and unmaps of iOS's tasks. So there is no PSS: `anon` (RssAnon) is a process's own
   pages, and `rss` counts shared file pages once per process.
-- **cpu%** is of one CPU: a process's ticks in the span (utime + stime, and cutime + cstime: the children it waited
-  for, so a shell loop is charged the short commands it starts) over the ticks one CPU had (the sum of `/proc/stat`'s
-  `cpu` line over the CPUs online). A process that started inside the span counts from 0. A parent that reaps a
-  long-lived child inside the span is charged that child's whole life once.
+- **cpu%** measures each process's own user and system ticks (`utime + stime`) as a percentage of one CPU.
+  The denominator is the change in the aggregate `/proc/stat` CPU counters divided by the online CPU count.
+  A process that started inside the interval counts from zero. When a process such as `launchd` reaps a child,
+  Linux adds the child's whole lifetime to `cutime + cstime`. The session excludes these counters. Work by children
+  that exit before the second reading can therefore be missing from the session total. Only the watcher and adb
+  group totals include the change in these counters for `sh`, an estimate of the cost of short commands such as
+  `getprop` and `ps`. The host total comes directly from the kernel and includes work by exited processes.
 - **Groups.** The session: the pid of `session/xnuhost.pid` when that process is an xnuhost, and the pids of
   `control/display.pid`, each with everything it started. The fork's watchers: every process whose command line
   names `oneios_switch.sh`, `oneios_return.sh` or `oneios_root.sh`, with its children (the key readers). adb: `adbd`

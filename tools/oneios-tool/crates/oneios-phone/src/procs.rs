@@ -16,6 +16,7 @@
 
 //! --threads PID uses a separate two-sample top read. Optional --sample uses
 //! a short-lived private simpleperf file for that native guest only.
+//! Native session rows use the guest comm and its own CPU ticks from the same stat sample.
 
 use crate::adb::{Adb, STAGE};
 use anyhow::{bail, Context, Result};
@@ -98,8 +99,10 @@ pub struct Proc {
     pub threads: u64,
     /// Kernel start ticks disambiguate a PID reused between snapshots.
     pub start_ticks: Option<u64>,
-    /// utime + stime + cutime + cstime at each snapshot: the process and the children it waited for
+    /// utime + stime at each snapshot, excluding lifetime CPU of reaped children.
     pub ticks: [Option<u64>; 2],
+    /// cutime + cstime, used only for short commands of watcher and adb shells.
+    pub waited_ticks: [u64; 2],
     pub uid: Option<u32>,
     pub rss_kb: Option<u64>,
     pub anon_kb: Option<u64>,
@@ -205,6 +208,7 @@ pub fn parse(out: &str) -> Capture {
                     let start = rest[19].parse::<u64>().ok();
                     if snap == 1 && (start.is_none() || p.start_ticks != start) {
                         p.ticks[0] = None;
+                        p.waited_ticks[0] = 0;
                     }
                     p.start_ticks = start;
                     p.pid = pid;
@@ -213,9 +217,11 @@ pub fn parse(out: &str) -> Capture {
                     let flags = rest[6].parse::<u64>().unwrap_or(0);
                     // a kernel thread: the flag, or (a kernel that hides it) no address space under kthreadd
                     p.kernel = flags & PF_KTHREAD != 0 || (rest[20] == "0" && (pid == 2 || p.ppid == 2));
-                    // its own time and that of the children it waited for (cutime, cstime): a shell loop's short
-                    // commands end between the readings, and their time is counted nowhere else
-                    p.ticks[snap] = Some([11, 12, 13, 14].iter().map(|&i| rest[i].parse::<u64>().unwrap_or(0)).sum());
+                    // wait() credits a child's entire lifetime at once, even if it ran for
+                    // minutes before our interval. Keep those counters out of launchd's CPU.
+                    let ticks = |i: usize| rest[i].parse::<u64>().unwrap_or(0);
+                    p.ticks[snap] = Some(ticks(11).saturating_add(ticks(12)));
+                    p.waited_ticks[snap] = ticks(13).saturating_add(ticks(14));
                     p.threads = rest[17].parse().unwrap_or(0);
                 }
             }
@@ -578,7 +584,18 @@ pub fn render(c: &Capture, sort: Sort, top: usize, kernel: bool) -> String {
             continue;
         }
         let sum = |f: &dyn Fn(&Row) -> u64| of.iter().map(|r| f(r)).sum::<u64>();
-        let cpu = span.map(|_| of.iter().filter_map(|r| r.cpu).sum::<f64>());
+        let cpu = span.map(|_| {
+            let mut total = of.iter().filter_map(|r| r.cpu).sum::<f64>();
+            // Keep the cost of short-lived commands such as ps and getprop in
+            // the shell groups. These usually start and exit between samples.
+            if matches!(g, Group::Fork | Group::Adb) {
+                for r in of.iter().filter(|r| r.p.comm == "sh" && r.cpu.is_some()) {
+                    let [a, b] = r.p.waited_ticks;
+                    total += share(b.saturating_sub(a)).unwrap_or_default();
+                }
+            }
+            total
+        });
         text += &format!(
             "{:<50} {:>5} {:>7} {:>7} {:>9} {:>9} {:>9}\n",
             g.title(),
@@ -590,7 +607,9 @@ pub fn render(c: &Capture, sort: Sort, top: usize, kernel: bool) -> String {
             mib(sum(&|r| r.p.rss_kb.unwrap_or(0))),
         );
     }
-    text += "  cpu%: of one CPU. anon: RssAnon, the process's own pages in RAM. swap: VmSwap, its pages in zram (compressed: a\n";
+    text +=
+        "  cpu%: own user + system time as a share of one CPU. Watcher and adb totals also include shell commands.\n";
+    text += "  anon: RssAnon, the process's own pages in RAM. swap: VmSwap, its pages in zram (compressed: a\n";
     text += "  stop frees about a third of that as RAM). rss: VmRSS, with file and shared pages, which several processes count.\n";
     // the services a session is about
     let watch = [
@@ -677,7 +696,16 @@ pub fn render(c: &Capture, sort: Sort, top: usize, kernel: bool) -> String {
             "pid", "cpu%", "anon MiB", "swap MiB", "rss MiB", "thr", "command"
         );
         for r in &own {
-            let name = if r.p.args.is_empty() { format!("({})", r.p.comm) } else { r.p.args.clone() };
+            // iKernel execs the guest in-process. argv stays at the shared
+            // launcher command, but PR_SET_NAME records each guest's basename.
+            let exe = program(&r.p.args);
+            let name = if matches!(exe, "ikernel" | "ikernel-ref") && !r.p.comm.is_empty() {
+                format!("{} [{exe}]", r.p.comm)
+            } else if r.p.args.is_empty() {
+                format!("({})", r.p.comm)
+            } else {
+                r.p.args.clone()
+            };
             text += &format!(
                 "{:>7} {:>6} {:>8} {:>8} {:>8} {:>4}  {}\n",
                 r.p.pid,
@@ -968,6 +996,51 @@ mod tests {
         assert_eq!(service(&c, 110), "vendor.qti.hardware.display.composer");
         assert_eq!(service(&c, 141), "adbd+");
         assert_eq!(service(&c, 700), "-");
+    }
+
+    #[test]
+    fn reaping_old_guests_does_not_inflate_launchd_or_session_cpu() {
+        let mut raw = String::from("@session 500\n");
+        for (snap, user, system, children_user, children_system, idle) in
+            [(1, 1977, 2975, 42870, 12555, 1000), (2, 1986, 2991, 44120, 13520, 1225)]
+        {
+            raw += &format!("@snap {snap}\ncpu {user} 0 {system} {idle}\ncpu0 0 0 0 0\n");
+            raw += &stat(500, "xnuhost", 1, 0, 1, 1, 3);
+            raw += &format!("501 (launchd) S 500 501 0 0 -1 0 0 0 0 0 {user} {system} {children_user} {children_system} 20 0 15 0 100 123456 2000 1\n");
+            if snap == 1 {
+                raw += &stat(502, "exited", 501, 0, 1500, 684, 4);
+            }
+        }
+        raw += "@args\n500 xnuhost --mode ikernel\n501 ikernel --root /guest\n@end\n";
+        let report = render(&parse(&raw), Sort::Cpu, 0, false);
+        // 25 ticks of its own over 250 ticks. The extra 2215 ticks a wait
+        // added to the children counters cannot be attributed to this span.
+        assert!(report.lines().any(|l| l.starts_with("the session (") && l.contains(" 10.0 ")), "{report}");
+        assert!(
+            report.lines().any(|l| l.ends_with("launchd [ikernel]") && l.split_whitespace().nth(1) == Some("10.0")),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn native_rows_identify_guest_processes_despite_identical_launcher_arguments() {
+        let mut raw = String::from("@session 500\n@snap 1\n");
+        raw += &stat(500, "xnuhost", 1, 0, 10, 10, 3);
+        raw += &stat(501, "launchd", 500, 0, 1, 1, 2);
+        raw += &stat(502, "SpringBoard", 501, 0, 2, 2, 8);
+        raw += &stat(503, "backboardd", 501, 0, 3, 3, 7);
+        raw += &stat(504, "ikernel-gpuhost", 500, 0, 4, 4, 9);
+        raw += "@args\n500 xnuhost --mode ikernel\n501 ikernel --root /guest\n502 /rt/bin/ikernel --root /guest\n503 /rt/bin/ikernel --root /guest\n504 ikernel-gpuhost --scanout @oneios-scanout\n@end\n";
+        let report = render(&parse(&raw), Sort::Cpu, 0, false);
+        for (pid, name) in [
+            ("501", "launchd [ikernel]"),
+            ("502", "SpringBoard [ikernel]"),
+            ("503", "backboardd [ikernel]"),
+            ("504", "ikernel-gpuhost --scanout @oneios-scanout"),
+        ] {
+            assert!(report.lines().any(|l| l.split_whitespace().next() == Some(pid) && l.ends_with(name)), "{report}");
+        }
+        assert!(!report.contains("--root /guest"));
     }
 
     #[test]
