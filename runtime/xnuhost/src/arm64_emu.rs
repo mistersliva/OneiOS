@@ -13,7 +13,7 @@
 //!   addresses remain out of bounds), check natural alignment before accessing memory, and leave all registers and PC
 //!   untouched on fault.
 
-#[path = "arm64_emu_a13.rs"]
+#[path = "arm64_emu_a13_host.rs"]
 pub mod a13;
 #[path = "arm64_emu_table.rs"]
 pub mod table;

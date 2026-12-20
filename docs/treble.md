@@ -298,7 +298,7 @@ hosted-XNU `A64T` flow has been removed from Treble init, `oneios-tool phone gsi
 
 - **`oneios-fwprep` shared-cache preparation**: runs `no_pauth` PAC/BTI stripping, `ldar` lowering for ARMv8.0-8.2
   targets (including Android host builds), and the `no_lse2` `objc_msgSend` patch for CPUs lacking `FEAT_LSE2`.
-- **Runtime `plain_forms` first-trap executable page rewriter**: replaces trapping PAC, BTI, and `LDAPR` instructions in
+- **Runtime `plain_forms` first-trap executable page rewriter**: replaces trapping PAC, BTI, `LDAPR` and eligible FP16 register moves in
   place on the first fault so subsequent executions run directly at native speed without repeated `SIGILL` traps.
 - **On-demand `patch_pacga` + `is_pacga_branch` stub pool**: rewrites `PACGA` instructions on demand into branches to a
   stub pool across both dyld shared-cache mappings and standalone Mach-O images.

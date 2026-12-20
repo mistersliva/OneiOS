@@ -2757,6 +2757,21 @@ One UI. A hosted image is unnecessary for this engine. See [Gunyah setup](gunyah
 
 ### 2.10 ikernel mode (`engine=ikernel`, `--mode ikernel`)
 
+On older ARM hosts iKernel follows iDroid's `AT_HWCAP` checks and first-trap instruction
+replacement. The native SIGILL handler also uses the register-only A13 implementation
+in `runtime/xnuhost/src/arm64_emu_a13.rs` for missing SIMD operations, including half-precision
+vector comparisons and indexed multiplies. Hosted memory and system instructions stay in
+`arm64_emu_a13_host.rs`. Native execution needs no CPU model list or per-build instruction table.
+When `HWCAP_FPHP` is missing, the same page rewriter replaces half-to-integer and half-to-half
+register moves with ARMv8.0 lane-zero moves. The reverse integer-to-half direction still uses
+the emulator to mask the high bits. The startup line `isa_compat:` lists the detected gaps.
+
+The loader reserves nearby atomic and RCpc2 stubs after mapping every Mach-O segment.
+It serializes publication with page replacement and fork so a child inherits both the branch
+and its target. Only equivalent loader rewrites survive shared-cache reuse. Guest writes
+still force a remap. The commpage uses the cached `hw.ncpu` count so forked launchers do
+not reenter bionic stdio to open `/sys/devices/system/cpu/possible`.
+
 On the Galaxy S26 Ultra, the native control link accepts an optional string `request_id` in
 `privacy_display.request` and echoes it in `privacy_display.response.json` on success or error
 for a decoded request. The [companion app](../userland/OneiOSApp/README.md) uses that ID to

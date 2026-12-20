@@ -52,6 +52,7 @@ mod jailbreak;
 mod kevent;
 mod loader;
 mod lock;
+mod lse_stub;
 mod mach;
 mod macho;
 mod memobj;

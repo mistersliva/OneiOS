@@ -12,6 +12,7 @@ pub struct Lacks {
     pub rcpc: bool,
     pub cntpct: bool,
     pub misc_v8: bool,
+    pub fphp: bool,
 }
 
 const INSN_RET: u32 = 0xd65f_03c0;
@@ -23,6 +24,16 @@ const INSN_DSB_ISHST: u32 = 0xd503_3a9f;
 /// (matching `plain_pauth`, `plain_ldapr` and `Options.no_pauth` in `oneios-fwprep/src/cache.rs`), or `0`
 /// where `w` has no 1:1 plain form or is not a trapping instruction.
 pub fn plain_form(w: u32, lacks: Lacks) -> u32 {
+    // These are bit moves, so no FPCR, NaN or rounding handling is needed.
+    // ARMv8.0 scalar DUP and UMOV both clear the result above bit 15.
+    if lacks.fphp {
+        if w & 0x7fff_fc00 == 0x1ee6_0000 {
+            return 0x0e02_3c00 | (w & 0x3ff); // FMOV Wd/Xd,Hn -> UMOV Wd,Vn.H[0]
+        }
+        if w & 0xffff_fc00 == 0x1ee0_4000 {
+            return 0x5e02_0400 | (w & 0x3ff); // FMOV Hd,Hn -> DUP Hd,Vn.H[0]
+        }
+    }
     if lacks.address_pac {
         if w == 0xd65f_0bff || w == 0xd65f_0fff {
             return INSN_RET; // RETAA, RETAB -> RET
@@ -94,6 +105,7 @@ pub fn is_plain(w: u32) -> bool {
         || (w & 0x3fff_fc00) == 0x08df_fc00
         || (w & 0xffff_ffe0) == 0xd53b_e040
         || (w & 0xffff_ffe0) == 0xd280_0000
+        || matches!(w & 0xffff_fc00, 0x0e02_3c00 | 0x5e02_0400)
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -281,7 +293,7 @@ mod tests {
 
     #[test]
     fn plain_form_rewrites_pauth_ldapr_cntpct_and_misc_v8() {
-        let all = Lacks { address_pac: true, rcpc: true, cntpct: true, misc_v8: true };
+        let all = Lacks { address_pac: true, rcpc: true, cntpct: true, misc_v8: true, fphp: true };
         assert_eq!(plain_form(0xd65f_0fff, all), INSN_RET); // RETAB -> RET
         assert_eq!(plain_form(0xd65f_0bff, all), INSN_RET); // RETAA -> RET
         assert_eq!(plain_form(0xd71f_0909, all), 0xd61f_0100); // BRAA x8, x9 -> BR x8
@@ -298,6 +310,21 @@ mod tests {
         assert!(is_plain(plain_form(0xd65f_0fff, all)));
         assert!(is_plain(plain_form(0xd53b_e025, all)));
         assert!(is_plain(plain_form(0xf8bf_c020, all)));
+    }
+
+    #[test]
+    fn half_moves_use_native_lane_zero_without_truncating_other_forms() {
+        let missing = Lacks { fphp: true, ..Default::default() };
+        for (op, native) in [(0x1ee6_0000, 0x0e02_3c00), (0x9ee6_0000, 0x0e02_3c00), (0x1ee0_4000, 0x5e02_0400)] {
+            for regs in 0..1024 {
+                assert_eq!(plain_form(op | regs, missing), native | regs);
+                assert!(is_plain(native | regs));
+                assert_eq!(plain_form(op | regs, Lacks::default()), 0);
+            }
+        }
+        // A GP source needs masking. Neither it nor a single-precision move is this fast path.
+        assert_eq!(plain_form(0x1ee7_0023, missing), 0);
+        assert_eq!(plain_form(0x1e20_4167, missing), 0);
     }
 
     #[test]

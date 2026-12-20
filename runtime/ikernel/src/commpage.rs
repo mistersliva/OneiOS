@@ -275,7 +275,9 @@ pub fn install() {
     vm::mark(vm::kCommpage, vm::kPage, true);
     vm::mark(vm::kCommpageRo, vm::kPage, true);
     let ro = vm::kCommpageRo as *mut u8;
-    let ncpu = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_CONF) } as c_int;
+    // Seed hw.ncpu before guest forks. Bionic sysconf opens cpu/possible
+    // through stdio, whose lock can be inherited from a vanished sibling.
+    let ncpu = crate::bsd_sysctl::ncpu();
     let caps = capabilities(ncpu);
     let mut si: libc::sysinfo = unsafe { core::mem::zeroed() };
     unsafe { libc::sysinfo(&mut si) };

@@ -196,7 +196,10 @@ fn fork_guest() -> libc::pid_t {
     trap::necp_before_fork();
     let gpu_pool = gpu::before_fork();
     let placement = crate::home_cores::before_clone();
+    // Snapshot branch sites, RX permissions and their shared-cache pools together.
+    let patches = crate::loader::PacgaLockGuard::lock();
     let (child, saved_errno) = aio.fork();
+    drop(patches);
     drop(placement);
     gpu::after_fork(gpu_pool, child == 0);
     if child == 0 {
@@ -1788,23 +1791,15 @@ fn shed_under_pressure() {
 
     let mut total_kb: c_long = 0;
     let mut avail_kb: c_long = -1;
-    // SAFETY: standard fopen/fgets/fclose on /proc/meminfo with a local buffer.
-    unsafe {
-        let f = libc::fopen(c"/proc/meminfo".as_ptr(), c"r".as_ptr());
-        if !f.is_null() {
-            let mut line = [0u8; 128];
-            while !libc::fgets(line.as_mut_ptr().cast(), line.len() as c_int, f).is_null() {
-                let bytes = cbuf(&line).to_bytes();
-                if let Some(v) = parse_meminfo_kb(bytes, b"MemTotal:") {
-                    total_kb = v;
-                    continue;
-                }
-                if let Some(v) = parse_meminfo_kb(bytes, b"MemAvailable:") {
-                    avail_kb = v;
-                    break;
-                }
+    // Avoid holding the C FILE lock while launchd forks a child.
+    if let Ok(info) = std::fs::read("/proc/meminfo") {
+        for bytes in info.split(|b| *b == 10) {
+            if let Some(v) = parse_meminfo_kb(bytes, b"MemTotal:") {
+                total_kb = v;
+            } else if let Some(v) = parse_meminfo_kb(bytes, b"MemAvailable:") {
+                avail_kb = v;
+                break;
             }
-            libc::fclose(f);
         }
     }
     if total_kb <= 0 || avail_kb < 0 {

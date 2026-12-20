@@ -25,8 +25,10 @@ static g_lse: AtomicBool = AtomicBool::new(false);
 static g_ilrcpc: AtomicBool = AtomicBool::new(false);
 static g_misc_v8: AtomicBool = AtomicBool::new(false);
 static g_fphp: AtomicBool = AtomicBool::new(false);
+static g_simd_fallback: AtomicBool = AtomicBool::new(false);
 static g_generic_key: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
-/// Striped spinlocks for 128-bit `CASP` emulation on ARMv8.0 CPUs without `HWCAP_ATOMICS`.
+/// Host tests without AArch64 exclusive pairs.
+#[cfg(not(target_arch = "aarch64"))]
 static CASP128_LOCKS: [AtomicBool; 64] = [const { AtomicBool::new(false) }; 64];
 
 // ---- traps replaced by plain instructions (ported from iDroid isa_compat.cpp #1126, #1259) ----
@@ -68,6 +70,7 @@ fn lacks() -> Lacks {
         rcpc: g_rcpc.load(Ordering::Relaxed),
         cntpct: g_cntpct.load(Ordering::Relaxed),
         misc_v8: g_misc_v8.load(Ordering::Relaxed),
+        fphp: g_fphp.load(Ordering::Relaxed),
     }
 }
 
@@ -121,9 +124,11 @@ pub(crate) fn is_tracked_code(pc: u64) -> bool {
 /// Returns `true` when `pc` was rewritten and the instruction should be re-executed immediately.
 fn rewrite_page(pc: u64) -> bool {
     let l = lacks();
-    if !l.address_pac && !l.rcpc && !l.cntpct && !l.misc_v8 {
+    if !l.address_pac && !l.rcpc && !l.cntpct && !l.misc_v8 && !l.fphp {
         return false;
     }
+    // Serialize whole-page replacement with branch installation, in loader lock order.
+    let _patch = crate::loader::PacgaLockGuard::lock();
     let _g = RangesGuard::lock();
     // SAFETY: guarded by `RANGES_LOCK`.
     unsafe {
@@ -169,12 +174,15 @@ fn rewrite_page(pc: u64) -> bool {
 /// True if another thread already rewrote the page containing `pc` before this thread handled its trap.
 fn rewritten_meanwhile(pc: u64) -> bool {
     let l = lacks();
-    if !l.address_pac && !l.rcpc && !l.cntpct && !l.misc_v8 {
+    if !l.address_pac && !l.rcpc && !l.cntpct && !l.misc_v8 && !l.fphp {
         return false;
     }
     let _g = RangesGuard::lock();
     // SAFETY: guarded by `RANGES_LOCK`; `pc` is the mapped trapping instruction word.
-    unsafe { (*G_RANGES.0.get()).contains(pc) && plain_forms::is_plain((pc as *const u32).read_unaligned()) }
+    unsafe {
+        ((*G_RANGES.0.get()).contains(pc) || crate::loader::in_shared_exec(pc))
+            && plain_forms::is_plain((pc as *const u32).read_unaligned())
+    }
 }
 
 fn fp_context(m: &mut mcontext_t) -> *mut fpsimd_context {
@@ -284,6 +292,21 @@ pub fn set_soft_pacga(on: bool) {
 pub fn pacga_stubs() -> bool {
     crate::features::on(crate::features::Feature::SoftPacga)
         && (g_generic_pac.load(Ordering::Relaxed) || g_soft_pacga.load(Ordering::Relaxed))
+}
+
+/// Whether on-demand LSE atomic stub patching is active (host lacks `HWCAP_ATOMICS`).
+pub fn lse_stubs() -> bool {
+    g_lse.load(Ordering::Relaxed)
+}
+
+/// Whether on-demand RCpc2 stub patching is active (host lacks `HWCAP_ILRCPC`).
+pub fn ilrcpc_stubs() -> bool {
+    g_ilrcpc.load(Ordering::Relaxed)
+}
+
+/// Whether executable stub pools should be reserved beside shared-cache code mappings.
+pub fn needs_stub_pools() -> bool {
+    pacga_stubs() || lse_stubs() || ilrcpc_stubs()
 }
 
 pub fn generic_key_address() -> u64 {
@@ -560,9 +583,11 @@ fn emulate_lse(m: &mut mcontext_t, insn: u32) -> bool {
         if (addr & (bytes as u64 - 1)) != 0 || !guest_addr_ok(addr, bytes as u64) || !check_guest_rw(addr, bytes) {
             return false;
         }
+        let cmp1 = if rs == 30 { 0 } else { m.regs[rs + 1] };
+        let new1 = if rt == 30 { 0 } else { m.regs[rt + 1] };
         if !is_64 {
-            let cmp = (m.regs[rs] as u32 as u64) | ((m.regs[rs + 1] as u32 as u64) << 32);
-            let new = (m.regs[rt] as u32 as u64) | ((m.regs[rt + 1] as u32 as u64) << 32);
+            let cmp = (m.regs[rs] as u32 as u64) | (cmp1 << 32);
+            let new = (m.regs[rt] as u32 as u64) | (new1 << 32);
             // SAFETY: 8-byte aligned writable guest address.
             let old = unsafe {
                 match (*(addr as *const AtomicU64)).compare_exchange(cmp, new, Ordering::AcqRel, Ordering::Acquire) {
@@ -570,31 +595,57 @@ fn emulate_lse(m: &mut mcontext_t, insn: u32) -> bool {
                 }
             };
             m.regs[rs] = old as u32 as u64;
-            m.regs[rs + 1] = (old >> 32) as u32 as u64;
+            if rs != 30 {
+                m.regs[rs + 1] = old >> 32;
+            }
         } else {
             let cmp0 = m.regs[rs];
-            let cmp1 = m.regs[rs + 1];
             let new0 = m.regs[rt];
-            let new1 = m.regs[rt + 1];
-            let lock = &CASP128_LOCKS[((addr >> 4) as usize) & 63];
-            while lock.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
-                core::hint::spin_loop();
-            }
-            // SAFETY: 16-byte aligned writable guest address guarded by striped spinlock.
+            // An already installed stub or a different process can access the same pair.
+            // Validate even a mismatch by writing the observed pair back exclusively.
+            #[cfg(target_arch = "aarch64")]
             let (old0, old1) = unsafe {
-                let p0 = addr as *const AtomicU64;
-                let p1 = (addr + 8) as *const AtomicU64;
-                let cur0 = (*p0).load(Ordering::Acquire);
-                let cur1 = (*p1).load(Ordering::Acquire);
-                if cur0 == cmp0 && cur1 == cmp1 {
-                    (*p0).store(new0, Ordering::Release);
-                    (*p1).store(new1, Ordering::Release);
-                }
-                (cur0, cur1)
+                let (lo, hi): (u64, u64);
+                // SAFETY: checked, 16-byte aligned guest pair. No stack accesses in the exclusive loop.
+                core::arch::asm!(
+                    "2: ldaxp {lo}, {hi}, [{addr}]",
+                    "cmp {lo}, {cmp0}",
+                    "ccmp {hi}, {cmp1}, #0, eq",
+                    "csel {a}, {new0}, {lo}, eq",
+                    "csel {b}, {new1}, {hi}, eq",
+                    "stlxp {status:w}, {a}, {b}, [{addr}]",
+                    "cbnz {status:w}, 2b",
+                    addr=in(reg) addr, cmp0=in(reg) cmp0, cmp1=in(reg) cmp1,
+                    new0=in(reg) new0, new1=in(reg) new1, lo=out(reg) lo, hi=out(reg) hi,
+                    a=out(reg) _, b=out(reg) _, status=out(reg) _, options(nostack)
+                );
+                (lo, hi)
             };
-            lock.store(false, Ordering::Release);
+            #[cfg(not(target_arch = "aarch64"))]
+            let (old0, old1) = {
+                let lock = &CASP128_LOCKS[((addr >> 4) as usize) & 63];
+                while lock.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+                    core::hint::spin_loop();
+                }
+                // SAFETY: 16-byte aligned writable guest address guarded by striped spinlock.
+                let (old0, old1) = unsafe {
+                    let p0 = addr as *const AtomicU64;
+                    let p1 = (addr + 8) as *const AtomicU64;
+                    let cur0 = (*p0).load(Ordering::Acquire);
+                    let cur1 = (*p1).load(Ordering::Acquire);
+                    if cur0 == cmp0 && cur1 == cmp1 {
+                        (*p0).store(new0, Ordering::Release);
+                        (*p1).store(new1, Ordering::Release);
+                    }
+                    (cur0, cur1)
+                };
+                lock.store(false, Ordering::Release);
+                (old0, old1)
+            };
             m.regs[rs] = old0;
-            m.regs[rs + 1] = old1;
+            if rs != 30 {
+                m.regs[rs + 1] = old1;
+            }
         }
         m.pc += 4;
         return true;
@@ -1783,6 +1834,8 @@ pub fn init() {
     g_misc_v8
         .store(hwcap & (HWCAP_DIT | HWCAP_SB | HWCAP_DCPOP) != (HWCAP_DIT | HWCAP_SB | HWCAP_DCPOP), Ordering::Relaxed);
     g_fphp.store(hwcap & HWCAP_FPHP == 0, Ordering::Relaxed);
+    let simd = HWCAP_ASIMDHP | HWCAP_ASIMDFHM | HWCAP_ASIMDRDM | HWCAP_ASIMDDP | HWCAP_FCMA;
+    g_simd_fallback.store(hwcap & simd != simd, Ordering::Relaxed);
     let (jscvt_, address_pac_, generic_pac_, rcpc_, sha3_, lse_, ilrcpc_, misc_v8_, fphp_) = flags();
     // (also where the processor has PACGA: the shared cache's may be ours all the same, see pacga.rs)
     let mut key = [0u64; 2];
@@ -1793,10 +1846,19 @@ pub fn init() {
     }
     g_generic_key[0].store(key[0], Ordering::Relaxed);
     g_generic_key[1].store(key[1], Ordering::Relaxed);
-    if jscvt_ || address_pac_ || generic_pac_ || rcpc_ || sha3_ || lse_ || ilrcpc_ || misc_v8_ || fphp_ {
-        ilog!(
-            kLoad,
-            "software ARM64 instructions:%s%s%s%s%s%s%s%s%s",
+    if jscvt_
+        || address_pac_
+        || generic_pac_
+        || rcpc_
+        || sha3_
+        || lse_
+        || ilrcpc_
+        || misc_v8_
+        || fphp_
+        || hwcap & simd != simd
+    {
+        logf!(
+            "ikernel: isa_compat: software ARM64 instructions:%s%s%s%s%s%s%s%s%s%s; plain_forms on demand",
             if jscvt_ { c" JSCVT" } else { c"" }.as_ptr(),
             if address_pac_ { c" address PAuth" } else { c"" }.as_ptr(),
             if generic_pac_ { c" PACGA" } else { c"" }.as_ptr(),
@@ -1805,7 +1867,8 @@ pub fn init() {
             if lse_ { c" LSE" } else { c"" }.as_ptr(),
             if ilrcpc_ { c" RCpc2" } else { c"" }.as_ptr(),
             if misc_v8_ { c" DIT/SB/CVAP" } else { c"" }.as_ptr(),
-            if fphp_ { c" FPHP" } else { c"" }.as_ptr()
+            if fphp_ { c" FPHP" } else { c"" }.as_ptr(),
+            if hwcap & simd != simd { c" SIMD" } else { c"" }.as_ptr()
         );
     }
 }
@@ -1855,6 +1918,42 @@ fn host_frequency() -> u64 {
     0
 }
 
+#[path = "../../xnuhost/src/arm64_emu_a13.rs"]
+mod registers;
+
+/// Translate iDroid's Linux signal frame to the shared register-only emulator.
+/// Memory access and PC validation remain entirely in the native runtime.
+fn emulate_simd(m: &mut mcontext_t, insn: u32) -> bool {
+    let fp = fp_context(m);
+    if fp.is_null() {
+        return false;
+    }
+    // SAFETY: fp_context verified the FPSIMD record in this thread's signal frame.
+    let fp = unsafe { &mut *fp };
+    let mut state = xnuhost_abi::XhUserState {
+        x: m.regs,
+        sp: m.sp,
+        pc: m.pc,
+        pstate: m.pstate,
+        tsd: 0,
+        fpsr: fp.fpsr,
+        fpcr: fp.fpcr,
+        v: fp.vregs.map(|v| xnuhost_abi::XhVreg { lo: v as u64, hi: (v >> 64) as u64 }),
+    };
+    if registers::emulate_registers(&mut state, insn).is_none() {
+        return false;
+    }
+    let rd = (insn & 31) as usize;
+    if rd < 31 {
+        m.regs[rd] = state.x[rd];
+    }
+    fp.vregs[rd] = (state.v[rd].hi as u128) << 64 | state.v[rd].lo as u128;
+    fp.fpsr = state.fpsr;
+    m.pstate = state.pstate;
+    m.pc = state.pc;
+    true
+}
+
 /// # Safety
 /// `uc` is the ucontext_t of a SIGILL on a guest instruction at uc_mcontext.pc.
 pub unsafe fn emulate(uc: *mut ucontext_t) -> bool {
@@ -1865,9 +1964,10 @@ pub unsafe fn emulate(uc: *mut ucontext_t) -> bool {
     // Before the feature flags: a host that has all of JSCVT, PAuth and RCpc still traps these.
     let op = insn & 0xffffffe0;
     if op == 0xd53be020 {
-        // mrs xN, CNTPCT_EL0: rewrite this Mach-O code page to CNTVCT_EL0 once so frame timers never trap again.
+        // mrs xN, CNTPCT_EL0: rewrite this Mach-O or shared-cache instruction to CNTVCT_EL0 once.
         g_cntpct.store(true, Ordering::Relaxed);
-        if rewrite_page(m.pc) {
+        let plain = 0xd53b_e040 | (insn & 31);
+        if rewrite_page(m.pc) || crate::loader::patch_shared_plain(m.pc, insn, plain) {
             return true;
         }
     }
@@ -1893,20 +1993,36 @@ pub unsafe fn emulate(uc: *mut ucontext_t) -> bool {
         }
         return true;
     }
-    // Another thread may have rewritten a PACGA or SoftPacga UDF to its stub after this thread trapped.
-    if pacga_stubs() && crate::loader::is_pacga_branch(m.pc, insn) {
+    // Another thread may have rewritten a PACGA, SoftPacga UDF, LSE atomic, or RCpc2 site to its stub.
+    if needs_stub_pools() && crate::loader::is_pacga_branch(m.pc, insn) {
         return true;
     }
     let (jscvt_, address_pac_, generic_pac_, rcpc_, sha3_, lse_, ilrcpc_, misc_v8_, fphp_) = flags();
-    if !jscvt_ && !address_pac_ && !generic_pac_ && !rcpc_ && !sha3_ && !lse_ && !ilrcpc_ && !misc_v8_ && !fphp_ {
+    let simd = g_simd_fallback.load(Ordering::Relaxed);
+    if !jscvt_
+        && !address_pac_
+        && !generic_pac_
+        && !rcpc_
+        && !sha3_
+        && !lse_
+        && !ilrcpc_
+        && !misc_v8_
+        && !fphp_
+        && !simd
+    {
         return rewritten_meanwhile(m.pc);
     }
-    // Fast path (iDroid #1126): rewrite all plain-form instructions in this Mach-O code page on first trap.
-    if plain_forms::plain_form(insn, lacks()) != 0 && rewrite_page(m.pc) {
+    // Fast path (iDroid #1126): rewrite all plain-form instructions in this Mach-O page (or shared-cache word) once.
+    let plain = plain_forms::plain_form(insn, lacks());
+    if plain != 0 && (rewrite_page(m.pc) || crate::loader::patch_shared_plain(m.pc, insn, plain)) {
         return true;
     }
-    if lse_ && emulate_lse(m, insn) {
-        return true;
+    if lse_ {
+        let site = m.pc;
+        if emulate_lse(m, insn) {
+            crate::loader::patch_lse_or_ilrcpc(site, insn);
+            return true;
+        }
     }
     if fphp_ && fp16::emulate(m, insn) {
         return true;
@@ -1928,13 +2044,20 @@ pub unsafe fn emulate(uc: *mut ucontext_t) -> bool {
     if rcpc_ && (insn & 0x3ffffc00) == 0x38bfc000 {
         return ldapr(m, insn);
     }
-    if ilrcpc_ && emulate_ilrcpc(m, insn) {
-        return true;
+    if ilrcpc_ {
+        let site = m.pc;
+        if emulate_ilrcpc(m, insn) {
+            crate::loader::patch_lse_or_ilrcpc(site, insn);
+            return true;
+        }
     }
     if misc_v8_ && emulate_misc_v8(m, insn) {
         return true;
     }
     if address_pac_ && address_pac(m, insn) {
+        return true;
+    }
+    if simd && emulate_simd(m, insn) {
         return true;
     }
     rewritten_meanwhile(m.pc)
@@ -1943,6 +2066,30 @@ pub unsafe fn emulate(uc: *mut ucontext_t) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn springboard_and_iconservices_half_vectors() {
+        // SAFETY: zero register state with a properly headed FPSIMD record.
+        let mut m: mcontext_t = unsafe { core::mem::zeroed() };
+        let fp = m.__reserved.as_mut_ptr().cast::<fpsimd_context>();
+        unsafe {
+            (*fp).head.magic = FPSIMD_MAGIC;
+            (*fp).head.size = size_of::<fpsimd_context>() as u32;
+            (*fp).vregs[10] = 0x4000_3c00_bc00_4000;
+            (*fp).vregs[0] = 0x3c00_3c00_0000_bc00;
+            (*fp).vregs[1] = u128::MAX;
+            (*fp).vregs[3] = 0x4000_3800_bc00_3c00;
+            (*fp).vregs[12] = 0x4200_0000_0000_4000;
+        }
+        assert!(emulate_simd(&mut m, 0x2ec0_2541)); // fcmgt v1.4h, v10.4h, v0.4h
+        assert_eq!(unsafe { (*fp).vregs[1] }, 0xffff_0000_0000_ffff);
+        assert!(emulate_simd(&mut m, 0x0f33_9060)); // fmul v0.4h, v3.4h, v3.h[3]
+        assert_eq!(unsafe { (*fp).vregs[0] }, 0x4400_3c00_c000_4000);
+        assert!(emulate_simd(&mut m, 0x2eca_2580)); // fcmgt v0.4h, v12.4h, v10.4h
+        assert_eq!(unsafe { (*fp).vregs[0] }, 0xffff_0000_ffff_0000);
+        assert!(!emulate_simd(&mut m, 0xd503_201f));
+        assert_eq!(m.pc, 12);
+    }
 
     #[test]
     fn jscvt_preserves_exactness_and_wraps_to_32_bits() {
@@ -2015,6 +2162,13 @@ mod tests {
         assert!(emulate_lse(&mut m, 0x4866_fca8));
         assert_eq!((pair.0, pair.1), (300, 400));
         assert_eq!((m.regs[6], m.regs[7]), (100, 200));
+        m.regs[30] = 300;
+        assert!(emulate_lse(&mut m, 0x487e_fca8)); // x30,xzr mismatches the high word
+        assert_eq!((pair.0, pair.1), (300, 400));
+        m.regs[6] = 300;
+        m.regs[7] = 400;
+        assert!(emulate_lse(&mut m, 0x4866_fcbe)); // replacement is x30,xzr
+        assert_eq!((pair.0, pair.1), (300, 0));
 
         // SB + MRS DIT
         m.regs[10] = 99;

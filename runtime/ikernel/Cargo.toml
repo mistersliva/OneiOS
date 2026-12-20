@@ -13,6 +13,7 @@ build = "build.rs"
 [dependencies]
 libc = "0.2"
 sha2 = "0.10"
+xnuhost-abi = { path = "../abi" }
 
 [features]
 default = ["main"]
