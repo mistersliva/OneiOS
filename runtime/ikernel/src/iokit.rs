@@ -1915,6 +1915,20 @@ fn load_registry_once(build: impl FnOnce()) {
     }
 }
 
+static PHONE_NOTCH: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+pub fn set_phone_notch(enabled: bool) {
+    PHONE_NOTCH.store(enabled, Ordering::Relaxed);
+}
+
+fn apply_panel_shape(product: &mut Value, notch: bool) {
+    // As in iDroid, MobileGestalt uses a nonzero island-notch-location
+    // on /product. Keep the prepared V54 registry intact for rollback.
+    if notch {
+        del_prop(product, b"island-notch-location");
+    }
+}
+
 fn build_registry() {
     let mut hp = [0u8; path::kMax];
     path::resolve(c"/System/Library/Caches/idroid/registry.bin", true, &mut hp, None, None);
@@ -1947,6 +1961,11 @@ fn build_registry() {
         fatal!("IOKit registry: bad file");
     }
     add_node(&root, -1);
+    if PHONE_NOTCH.load(Ordering::Relaxed) {
+        for node in building_nodes().iter_mut().filter(|n| n.name == b"product") {
+            apply_panel_shape(&mut node.props, true);
+        }
+    }
     // MobileGestalt reads the backing scale from IODeviceTree:/chosen (fwprep/registry.go).
     if identity::display_scale() != 3 {
         for n in building_nodes().iter_mut() {
@@ -8723,6 +8742,18 @@ mod tests {
         assert_eq!(table.get(i).unwrap().state.try_lock().unwrap().notify[2], 9);
         assert_eq!(table.add(Connection::new(4, 7)), hole + 1);
         assert!(table.get(hole).is_none());
+    }
+
+    #[test]
+    fn conventional_notch_preserves_product_display_metadata() {
+        let mut props = Value::default();
+        set_prop(&mut props, b"island-notch-location", vbytes(&144u32.to_le_bytes()));
+        set_prop(&mut props, b"artwork-device-subtype", vbytes(&2868u32.to_le_bytes()));
+        apply_panel_shape(&mut props, false);
+        assert_eq!(props.get(b"island-notch-location").unwrap().s, 144u32.to_le_bytes());
+        apply_panel_shape(&mut props, true);
+        assert!(props.get(b"island-notch-location").is_none());
+        assert_eq!(props.get(b"artwork-device-subtype").unwrap().s, 2868u32.to_le_bytes());
     }
 
     #[test]

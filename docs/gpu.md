@@ -30,6 +30,21 @@ For native iKernel, [guest IOSurface ownership](port-handoff/wallpaper-guest.md)
 describes how process teardown releases abandoned mappings while preserving
 surviving clients and Mach rights.
 
+On the Xiaomi Mi A3 the iDroid graphics bundle uses the wire v3 Reims GPU host.
+The flashed GSI with the staged Turnip driver defaults to iDroid's
+`TU_DEBUG=sysmem,noubwc` on this profile. Both one-shot tests reached Home on 24C69.
+Explicit `TU_DEBUG` values take precedence. Set `ikernel-turnip-uncompressed=0`
+to restore `nocb,sysmem` or `TU_DEBUG=nocb` in the supervisor environment for
+automatic tile selection. The earlier compressed system-memory run reached
+SpringBoard launch and Setup, then the phone reset with
+`TZ-xpu-uio`. The reset cause remains open. UniXNU's native PM4 path described above
+targets other GPU generations and uses a different transport.
+
+With the rollback setting, `phone gsi service start --turnip-sysmem-once`
+requests iDroid's `TU_DEBUG=sysmem,noubwc` preset. This prevents Turnip from choosing
+UBWC for internal images and leaves Metal and Vulkan acceleration enabled. It also
+omits `nocb`, so this comparison cannot isolate compression as the cause of a reset.
+
 **Astronomy.** The native GPU host translates AegirPoster's BGR10_XR_sRGB
 requests (555) to BGR10_XR (554) for texture descriptors, views and render
 attachments before Reims processes them. This keeps the packed XR layout

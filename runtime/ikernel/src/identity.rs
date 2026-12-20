@@ -165,6 +165,48 @@ pub fn display_scale() -> u32 {
     SCALE.load(Ordering::Relaxed)
 }
 
+// iDroid PhoneDisplay and kernel/identity.cpp: canonical even-point heights
+// from the stock iPhone aspect ratio to 21:9, including exact panel fits.
+fn phone_mode(spec: &CStr) -> Option<(u32, u32, u32)> {
+    let text = spec.to_str().ok()?;
+    let (size, scale) = text.split_once('@')?;
+    let scale = match scale {
+        "2" => 2,
+        "3" => 3,
+        _ => return None,
+    };
+    let (width, height) = size.split_once('x')?;
+    let dimension = |s: &str| {
+        if s.starts_with('0') || !s.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        s.parse::<u32>().ok()
+    };
+    let w = dimension(width)?;
+    let h = dimension(height)?;
+    let points = w / scale;
+    if !matches!(points, 320 | 346 | 360 | 390 | 406 | 460 | 520) || w != points * scale {
+        return None;
+    }
+    let min = 2 * ((points * 422 + 195) / 390) * scale;
+    let max = 2 * ((points * 7 + 3) / 6) * scale;
+    ((min..=max).contains(&h) && h % (2 * scale) == 0).then_some((w, h, scale))
+}
+
+#[test]
+fn idroid_phone_layouts_use_even_points_and_native_fit() {
+    assert_eq!(phone_mode(c"720x1560@2"), Some((720, 1560, 2)));
+    assert_eq!(phone_mode(c"1080x2340@3"), Some((1080, 2340, 3)));
+    assert_eq!(phone_mode(c"812x1760@2"), Some((812, 1760, 2)));
+    assert_eq!(phone_mode(c"1170x2532@3"), Some((1170, 2532, 3)));
+    assert!(phone_mode(c"720x1680@2").is_some());
+    for bad in
+        [c"720x1560@3", c"720x1562@2", c"720x1684@2", c"720x1552@2", c"0720x1560@2", c"720x1560@2x", c"720x1560@0"]
+    {
+        assert_eq!(phone_mode(bad), None);
+    }
+}
+
 /// Applies one of the app's phone display layouts for this boot.
 ///
 /// # Safety
@@ -173,26 +215,14 @@ pub unsafe fn configure_display(spec: &CStr) -> bool {
     if !phone() {
         return false;
     }
-    for points in [320u32, 346, 390, 460, 520] {
-        for scale in [2u32, 3] {
-            let w = points * scale;
-            let h = 2 * ((points * 422 + 195) / 390) * scale;
-            let mut mode = [0; 32];
-            // SAFETY: the format matches the unsigned arguments and mode has room for the result.
-            unsafe { libc::snprintf(mode.as_mut_ptr().cast(), mode.len(), c"%ux%u@%u".as_ptr(), w, h, scale) };
-            if spec != cbuf(&mode) {
-                continue;
-            }
-            // SAFETY: the caller guarantees exclusive access.
-            let id = unsafe { &mut *IDENTITY.get() };
-            id.panel_width = w;
-            id.panel_height = h;
-            id.panel_ppi = (460 * w + 585) / 1170;
-            SCALE.store(scale, Ordering::Relaxed);
-            return true;
-        }
-    }
-    false
+    let Some((w, h, scale)) = phone_mode(spec) else { return false };
+    // SAFETY: the caller guarantees exclusive access.
+    let id = unsafe { &mut *IDENTITY.get() };
+    id.panel_width = w;
+    id.panel_height = h;
+    id.panel_ppi = (460 * w + 585) / 1170;
+    SCALE.store(scale, Ordering::Relaxed);
+    true
 }
 
 pub fn phone() -> bool {

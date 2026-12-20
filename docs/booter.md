@@ -2771,6 +2771,24 @@ reset records the Linux boot ID in `session/treble-xpu-boot` and returns before 
 This leaves ADB available for recovery. A subsequent `oneios-tool phone gsi service start`
 in the same Linux boot can start the updated runtime. The guard never changes slot metadata.
 
+The optional `--turnip-sysmem-once` start creates an empty `session/turnip-sysmem-<boot-id>`
+directory. The GPU launcher removes it atomically before choosing the Mi A3 Turnip preset.
+Only the current Linux boot ID matches. An explicit driver environment still wins.
+
+On the Mi A3's native 720x1560 mode at 2x, the supervisor passes both
+`--panel 720x1560@283` (measured physical density, overridable with `ikernel-ppi`)
+and `--phone-display 720x1560@2` (UIKit backing scale). The Rust iDroid port accepts
+360 and 406 point widths and even-point heights through 21:9. At launch the scale
+feeds the device tree's `/chosen/display-scale` and a changed mode invalidates the
+generated MobileGestalt display cache. Panel resolution and touch axes stay unchanged.
+
+The Mi A3 profile defaults to a conventional notch. iKernel omits
+`island-notch-location` from the in-memory product node. A `-notch` suffix on
+the display marker refreshes the cached capability once per change.
+`ikernel-dynamic-island=1` keeps the firmware's original product traits.
+The Mi A3 Treble GSI selects `sysmem,noubwc` on staged Turnip. Use
+`ikernel-turnip-uncompressed=0` for the previous `nocb,sysmem` path.
+
 On this phone, default QoS in SpringBoard and backboardd retains CFS nice -8.
 Utility and background QoS still lower priority. Each image selects its scheduling
 tier at exec and children inherit it until exec. On kernels rejecting the clamp

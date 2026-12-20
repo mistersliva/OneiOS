@@ -1516,6 +1516,15 @@ uptime and boot reasons.
 stop or start `oneios_treble`. Both require `ro.oneios.treble.standalone=1` and leave
 slot selection and rollback intact. Requests are asynchronous. Confirm the service
 has stopped before replacing runtime files. Follow a start with `$T phone log --follow`.
+
+The Mi A3 GSI defaults to uncompressed Turnip and a conventional notch. To revert,
+set `ikernel-turnip-uncompressed=0` and/or `ikernel-dynamic-island=1` in
+`xnuhost.conf` before the next start. For one uncompressed launch while opted out,
+stage the matching runtime
+and use `$T phone gsi service start --turnip-sysmem-once` on the stopped iKernel GSI on B.
+Confirm `TU_DEBUG=sysmem,noubwc` in the GPU log. An explicit `TU_DEBUG` takes precedence.
+The request expires on consumption or a Linux reboot and leaves boot retries unchanged.
+
 For a reboot loop use `$T phone -s SERIAL gsi recover --slot b --pstore out/console.log`.
 The command waits once for the named root ADB device, or acts immediately if online.
 It checks the running slot and the `oneios_treble` service before requesting a stop.

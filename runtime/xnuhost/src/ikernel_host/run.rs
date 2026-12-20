@@ -402,6 +402,40 @@ fn hold_after_xpu_reset(cmdline: &str, boot_id: &str, session: &Path) -> std::io
     Ok(true)
 }
 
+// Keep the staged Vulkan driver and all Metal features. A610 has only one
+// CCU and no fast GMEM clear. Render directly in system memory instead of
+// binning and resolving the multi-attachment icon passes on this profile.
+fn turnip_render_path(
+    env: &mut Vec<String>,
+    profile: &str,
+    custom_driver: bool,
+    session: &Path,
+    boot_id: &str,
+    uncompressed: bool,
+) {
+    // An empty, boot-scoped directory is an atomic one-shot request. No
+    // config or Android property is changed, even if a GPU reset follows.
+    let id = boot_id.trim();
+    let once = !session.as_os_str().is_empty()
+        && id.len() == 36
+        && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+        && std::fs::remove_dir(session.join(format!("turnip-sysmem-{id}"))).is_ok();
+    if custom_driver && profile == "xiaomi-mi-a3" && !env.iter().any(|v| v.starts_with("TU_DEBUG=")) {
+        env.push(if once || uncompressed { "TU_DEBUG=sysmem,noubwc" } else { "TU_DEBUG=nocb,sysmem" }.into());
+    }
+}
+
+fn phone_ui_env(env: &mut Vec<String>, profile: &str, settings: &Settings) {
+    let mi_a3 = profile == "xiaomi-mi-a3";
+    if mi_a3 || settings.was_set("ikernel-dynamic-island") {
+        let island = settings.was_set("ikernel-dynamic-island") && settings.dynamic_island;
+        set_env_var(env, "ONEIOS_PHONE_NOTCH", if island { "0" } else { "1" });
+    }
+    if mi_a3 {
+        set_env_var(env, "ONEIOS_UI_NICE_FLOOR", "1");
+    }
+}
+
 /// engine=ikernel: the whole session.
 pub fn main(config: &Config) -> i32 {
     let s = &config.ikernel;
@@ -709,7 +743,20 @@ fn run_children(
     if let Some(path) = s.gpu_host() {
         let gpu_driver = s.gpu_driver();
         let argv = gpu_host_argv(path, panel, turn, gpu_driver, s.feature_on("frame-hint"), s.gpu_adapt);
-        let mut gpu_env = gpu_host_env_for_settings(&env, &config.runtime, gpu_driver.is_some(), s, &|d| {
+        let mut gpu_base = env.clone();
+        let profile = config.host.as_ref().map_or("", |h| h.0.name);
+        if profile == "xiaomi-mi-a3" && Path::new("/system/etc/init/oneios-treble.rc").is_file() {
+            let id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap_or_default();
+            turnip_render_path(
+                &mut gpu_base,
+                profile,
+                gpu_driver.is_some(),
+                Path::new(&config.session),
+                &id,
+                s.turnip_uncompressed,
+            );
+        }
+        let mut gpu_env = gpu_host_env_for_settings(&gpu_base, &config.runtime, gpu_driver.is_some(), s, &|d| {
             std::path::Path::new(d).is_dir()
         });
         if !config.data.is_empty() {
@@ -726,6 +773,9 @@ fn run_children(
             has_kgsl,
             addfb2_modifiers,
         );
+        if let Some(tu) = gpu_env.iter().find(|v| v.starts_with("TU_DEBUG=")) {
+            logi!("ikernel: gpu host: {}", tu);
+        }
         logi!("ikernel: gpu host: {}", argv.join(" "));
         // Spawn ikernel-gpuhost strictly CFS-only (rtprio=0, unbounded RLIMIT_RTTIME) so heavy shader compilation
         // (e.g. Camera Cinematic/Portrait pipelines) can never enter SCHED_FIFO or be killed by SIGXCPU (signal 24).
@@ -757,11 +807,13 @@ fn run_children(
     }
     let mut ik_settings = s.clone();
     ik_settings.ppi = ppi;
-    let argv = options::argv(&ik_settings, panel);
+    let profile = config.host.as_ref().map_or("", |h| h.0.name);
+    let argv = options::argv_for_display(&ik_settings, panel, profile, config.scale);
     logi!("ikernel: {}", argv.join(" "));
     let mut ik_env = ikernel_env(&env, s, bridge.resolv_conf().as_deref(), config.ram_session_reserve);
     swap_pacing_env(&mut ik_env, s, bridge.is_s24_ultra());
     features_env(&mut ik_env, s);
+    phone_ui_env(&mut ik_env, profile, s);
     set_env_var(&mut ik_env, "ONEIOS_S25_PDN", if bridge.s25_pdn() { "1" } else { "0" });
     set_env_var(&mut ik_env, "ONEIOS_NATIVE_SAPD", if sapd { "1" } else { "0" });
     set_env_var(&mut ik_env, "IDROID_ENVIRONMENT_SENSORS", &bridge.environmental_mask().to_string());
@@ -825,6 +877,52 @@ mod tests {
         assert!(hold_after_xpu_reset(reason, "b", &dir).unwrap());
         std::fs::remove_file(dir.join("treble-xpu-boot")).unwrap();
         std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn mi_a3_passes_native_phone_scale_separately_from_panel_ppi() {
+        let panel = Panel { width: 720, height: 1560, hz: 60 };
+        let mut s = options::Settings::default();
+        s.ppi = 283;
+        let args = options::argv_for_display(&s, panel, "xiaomi-mi-a3", 2);
+        assert!(args.windows(2).any(|p| p == ["--panel", "720x1560@283"]));
+        assert!(args.windows(2).any(|p| p == ["--phone-display", "720x1560@2"]));
+        assert_eq!(args.last(), Some(&s.program));
+        for (profile, scale) in [("galaxy-s24-ultra", 2), ("xiaomi-mi-a3", 3)] {
+            assert_eq!(options::argv_for_display(&s, panel, profile, scale), options::argv(&s, panel));
+        }
+    }
+
+    #[test]
+    fn sysmem_only_for_mi_a3_staged_turnip_without_override() {
+        let mut env = Vec::new();
+        let dir = std::env::temp_dir().join(format!("oneios-turnip-{}", std::process::id()));
+        let id = "10000000-0000-0000-0000-123456789abc";
+        turnip_render_path(&mut env, "galaxy-s24-ultra", true, &dir, id, true);
+        turnip_render_path(&mut env, "xiaomi-mi-a3", false, &dir, id, true);
+        assert!(env.is_empty());
+        std::fs::create_dir_all(dir.join(format!("turnip-sysmem-{id}"))).unwrap();
+        turnip_render_path(&mut env, "xiaomi-mi-a3", true, &dir, &format!("{id}\n"), false);
+        assert_eq!(env, ["TU_DEBUG=sysmem,noubwc"]);
+        env.clear();
+        turnip_render_path(&mut env, "xiaomi-mi-a3", true, &dir, id, false);
+        assert_eq!(env, ["TU_DEBUG=nocb,sysmem"]);
+        std::fs::remove_dir(&dir).unwrap();
+        let mut explicit = vec!["TU_DEBUG=nocb".to_owned()];
+        turnip_render_path(&mut explicit, "xiaomi-mi-a3", true, &dir, id, true);
+        assert_eq!(explicit, ["TU_DEBUG=nocb"]);
+        let mut s = Settings::default();
+        env.clear();
+        phone_ui_env(&mut env, "galaxy-s24-ultra", &s);
+        assert!(env.is_empty());
+        turnip_render_path(&mut env, "xiaomi-mi-a3", true, &dir, id, s.turnip_uncompressed);
+        phone_ui_env(&mut env, "xiaomi-mi-a3", &s);
+        assert_eq!(env, ["TU_DEBUG=sysmem,noubwc", "ONEIOS_PHONE_NOTCH=1", "ONEIOS_UI_NICE_FLOOR=1"]);
+        s.set("ikernel-dynamic-island", "1").unwrap();
+        s.set("ikernel-turnip-uncompressed", "0").unwrap();
+        phone_ui_env(&mut env, "xiaomi-mi-a3", &s);
+        assert!(env.contains(&"ONEIOS_PHONE_NOTCH=0".to_owned()));
+        assert!(!s.turnip_uncompressed);
     }
 
     #[test]

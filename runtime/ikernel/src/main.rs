@@ -76,17 +76,24 @@ mod wifi;
 /// namespace idroid { char g_exe_path[1024]; }
 pub static g_exe_path: global::Global<[u8; 1024]> = global::Global::new([0; 1024]);
 
-/// Records the active panel shape (`"{width}x{height}@{scale}\n"`) in `<parent-of-root>/display-mode`
+/// Records the active panel shape (including an optional "-notch" suffix) in `<parent-of-root>/display-mode`
 /// and drops MobileGestalt's screen-geometry caches whenever the shape changes (iDroid #3501).
 ///
 /// Leaves `Managed Preferences/mobile/com.apple.springboard.plist` untouched (Dynamic Island
 /// idle-fill preference lives in `oneios-fwprep` per #3627, and S24/S25/S26 Ultra keeps OneiOS's
 /// own island tweak). Returns `true` if the display mode changed and cache invalidation ran.
-pub(crate) fn sync_display_mode_cache(root: &std::path::Path, width: u32, height: u32, scale: u32) -> bool {
+pub(crate) fn sync_display_mode_cache(
+    root: &std::path::Path,
+    width: u32,
+    height: u32,
+    scale: u32,
+    notch: bool,
+) -> bool {
     if width == 0 || height == 0 || scale == 0 {
         return false;
     }
-    let mode = format!("{width}x{height}@{scale}\n");
+    let shape = if notch { "-notch" } else { "" };
+    let mode = format!("{width}x{height}@{scale}{shape}\n");
     let marker_dir = match root.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => std::path::Path::new("."),
@@ -131,10 +138,7 @@ pub(crate) fn sync_display_mode_cache(root: &std::path::Path, width: u32, height
         }
     }
 
-    if ok {
-        let _ = std::fs::write(&marker, mode.as_bytes());
-    }
-    ok
+    ok && std::fs::write(&marker, mode.as_bytes()).is_ok()
 }
 
 #[cfg(not(test))]
@@ -449,8 +453,18 @@ mod main_cpp {
                 let phone = identity::get();
                 iokit::g_panel_width.store(phone.panel_width, Ordering::Relaxed);
                 iokit::g_panel_height.store(phone.panel_height, Ordering::Relaxed);
-                iokit::g_panel_ppi.store(phone.panel_ppi, Ordering::Relaxed);
+                // A physical --panel density (including an explicit ikernel-ppi)
+                // takes precedence over the layout's estimated density.
+                if iokit::g_panel_ppi.load(Ordering::Relaxed) == 0 {
+                    iokit::g_panel_ppi.store(phone.panel_ppi, Ordering::Relaxed);
+                }
             }
+            let notch = identity::phone()
+                && std::env::var_os("ONEIOS_PHONE_NOTCH").as_deref() == Some(std::ffi::OsStr::new("1"));
+            iokit::set_phone_notch(notch);
+            crate::threads::set_ui_nice_floor(
+                std::env::var_os("ONEIOS_UI_NICE_FLOOR").as_deref() == Some(std::ffi::OsStr::new("1")),
+            );
             if identity::phone() && eq(program, c"/sbin/launchd") {
                 let phone = identity::get();
                 let width = match iokit::g_panel_width.load(Ordering::Relaxed) {
@@ -462,7 +476,10 @@ mod main_cpp {
                     v => v,
                 };
                 let scale = identity::display_scale();
-                if crate::sync_display_mode_cache(root_path, width, height, scale) {
+                if notch {
+                    logf!("ikernel: display: conventional notch, Dynamic Island off");
+                }
+                if crate::sync_display_mode_cache(root_path, width, height, scale, notch) {
                     logf!(
                         "ikernel: display: cleared MobileGestalt cache for display mode %ux%u@%u",
                         width,
@@ -609,7 +626,7 @@ mod tests {
         // S24/S25/S26 Ultra steady-state marker already recorded.
         std::fs::write(dir.path().join("display-mode"), b"1440x3120@3\n").unwrap();
 
-        assert!(!sync_display_mode_cache(&root, 1440, 3120, 3));
+        assert!(!sync_display_mode_cache(&root, 1440, 3120, 3, false));
         assert_eq!(std::fs::read(&fixed).unwrap(), b"cached-ultra-gestalt");
         assert_eq!(std::fs::read(&springboard).unwrap(), b"existing-managed-pref");
     }
@@ -634,7 +651,7 @@ mod tests {
         std::fs::write(dir.path().join("display-mode"), b"1440x3120@3\n").unwrap();
 
         // Shape change (e.g. Fold cover -> inner, or --panel override): drops both caches and updates marker.
-        assert!(sync_display_mode_cache(&root, 1812, 2176, 3));
+        assert!(sync_display_mode_cache(&root, 1812, 2176, 3, false));
         assert!(!fixed.exists());
         assert!(!uuid.exists());
         assert_eq!(std::fs::read_to_string(dir.path().join("display-mode")).unwrap(), "1812x2176@3\n");
@@ -642,11 +659,11 @@ mod tests {
 
         // Subsequent boot with the same shape does not touch a newly generated cache.
         std::fs::write(&fixed, b"fresh-cache").unwrap();
-        assert!(!sync_display_mode_cache(&root, 1812, 2176, 3));
+        assert!(!sync_display_mode_cache(&root, 1812, 2176, 3, false));
         assert_eq!(std::fs::read(&fixed).unwrap(), b"fresh-cache");
 
         // Scale change also invalidates.
-        assert!(sync_display_mode_cache(&root, 1812, 2176, 2));
+        assert!(sync_display_mode_cache(&root, 1812, 2176, 2, false));
         assert!(!fixed.exists());
         assert_eq!(std::fs::read_to_string(dir.path().join("display-mode")).unwrap(), "1812x2176@2\n");
     }
@@ -663,8 +680,19 @@ mod tests {
         std::fs::create_dir_all(fixed.parent().unwrap()).unwrap();
         std::os::unix::fs::symlink(&victim, &fixed).unwrap();
 
-        assert!(!sync_display_mode_cache(&root, 1080, 2340, 3));
+        assert!(!sync_display_mode_cache(&root, 1080, 2340, 3, false));
         assert!(victim.exists(), "symlink target outside root must never be unlinked");
         assert!(!dir.path().join("display-mode").exists());
+    }
+
+    #[test]
+    fn notch_change_refreshes_gestalt_once_in_either_direction() {
+        let dir = TempDir::new("notch");
+        let root = dir.path().join("rootfs");
+        assert!(sync_display_mode_cache(&root, 720, 1560, 2, false));
+        assert!(sync_display_mode_cache(&root, 720, 1560, 2, true));
+        assert_eq!(std::fs::read_to_string(dir.path().join("display-mode")).unwrap(), "720x1560@2-notch\n");
+        assert!(!sync_display_mode_cache(&root, 720, 1560, 2, true));
+        assert!(sync_display_mode_cache(&root, 720, 1560, 2, false));
     }
 }
