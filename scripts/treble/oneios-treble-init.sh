@@ -24,7 +24,6 @@ IKERNEL_BIN=$STAGE/runtime/bin/ikernel
 DEFAULT_IKERNEL_ROOT=$STAGE/ikernel-root
 IMAGE_MANIFEST=$STAGE/image/manifest.json
 CONF_FILE=$CONF_DIR/xnuhost.conf
-A64_TABLE=$CONF_DIR/a64-patch-table.bin
 
 mkdir -p "$LOG_DIR" "$SESSION_DIR" "$CONF_DIR" "$DATA_DIR" "$DATA_DIR/ikernel-scratch" 2>/dev/null || true
 
@@ -256,11 +255,6 @@ else
 		--set hw-backend=auto \
 		--set hw-backend-fallback=1 \
 		--set ram-session-reserve=256M
-	if [ -f "$A64_TABLE" ]; then
-		if ! [ -f "$CONF_FILE" ] || ! grep -Eq '^[[:space:]]*a64-table[[:space:]]*=' "$CONF_FILE"; then
-			set -- "$@" --set "a64-table=$A64_TABLE"
-		fi
-	fi
 fi
 
 if [ -f "$CONF_FILE" ]; then

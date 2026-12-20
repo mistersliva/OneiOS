@@ -295,55 +295,12 @@ pub fn phone_gsi_flash(
     Ok(oneios_tool_cmd(paths, args, "Flash iKernel GSI (Fastboot/Fastbootd)"))
 }
 
-pub fn a64_selftest(paths: &RepoPaths) -> CommandSpec {
-    oneios_tool_cmd(paths, vec!["a64".to_string(), "selftest".to_string()], "A64 Non-PAC Lowering Selftest")
-}
-
-pub fn a64_lower_runtime_table(paths: &RepoPaths, cache_path: &str, table_out: &str) -> Result<CommandSpec, String> {
-    let cache = cache_path.trim();
-    let out = table_out.trim();
-    if cache.is_empty() {
-        return Err("dyld shared cache path (--cache) is required.".to_string());
-    }
-    if out.is_empty() {
-        return Err("Output a64-patch-table.bin path (--runtime-table) is required.".to_string());
-    }
-    Ok(oneios_tool_cmd(
-        paths,
-        vec![
-            "a64".to_string(),
-            "lower".to_string(),
-            "--cache".to_string(),
-            cache.to_string(),
-            "--runtime-table".to_string(),
-            out.to_string(),
-        ],
-        "Generate a64-patch-table.bin",
-    ))
-}
-
-pub fn stage_a64_table(paths: &RepoPaths, serial: Option<&str>, local_table: &str) -> Result<CommandSpec, String> {
-    let table = local_table.trim();
-    if table.is_empty() {
-        return Err("Local a64-patch-table.bin path cannot be empty.".to_string());
-    }
-    let mut args = Vec::new();
-    push_serial_flag(&mut args, serial);
-    args.extend([
-        "push".to_string(),
-        table.to_string(),
-        "/data/local/tmp/oneios/config/a64-patch-table.bin".to_string(),
-    ]);
-    Ok(CommandSpec::new("adb", args, "Stage a64-patch-table.bin").with_cwd(paths.root.clone()))
-}
-
 pub fn treble_standalone(
     paths: &RepoPaths,
     serial: Option<&str>,
     action: &str,
     cpus: Option<&str>,
     ram: Option<&str>,
-    table: Option<&str>,
 ) -> Result<CommandSpec, String> {
     if !matches!(action, "start" | "stop" | "status") {
         return Err(format!("Unknown standalone action: {action}"));
@@ -360,10 +317,6 @@ pub fn treble_standalone(
         if let Some(r) = ram.filter(|s| !s.trim().is_empty()) {
             args.push("--ram".to_string());
             args.push(r.trim().to_string());
-        }
-        if let Some(t) = table.filter(|s| !s.trim().is_empty()) {
-            args.push("--table".to_string());
-            args.push(t.trim().to_string());
         }
     }
     Ok(oneios_tool_cmd(paths, args, format!("Treble Standalone (iKernel): {action}")))
@@ -802,22 +755,14 @@ mod tests {
             ]
         );
 
-        let standalone = treble_standalone(
-            &paths,
-            Some("abc123"),
-            "start",
-            Some("8"),
-            Some("2560M"),
-            Some("/data/local/tmp/oneios/config/a64-patch-table.bin"),
-        )
-        .unwrap();
+        let standalone = treble_standalone(&paths, Some("abc123"), "start", Some("8"), Some("2560M")).unwrap();
         assert_eq!(standalone.program, "/repo/bin/oneios-tool");
         assert!(standalone.args.contains(&"gsi".to_string()));
         assert!(standalone.args.contains(&"standalone".to_string()));
         assert!(standalone.args.contains(&"ikernel".to_string()));
         assert!(standalone.args.contains(&"--cpus".to_string()));
         assert!(standalone.args.contains(&"--ram".to_string()));
-        assert!(standalone.args.contains(&"--table".to_string()));
+        assert!(!standalone.args.contains(&"--table".to_string()));
     }
 
     #[test]

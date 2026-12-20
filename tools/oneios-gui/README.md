@@ -29,14 +29,15 @@ frame with 10 pt corners, inset 8 pt from the window's edges.
      `oneios-tool app install|stage-scripts|version|doctor`; the `xnuhost.conf` switch table (`phone conf
      show|set|unset|clear` and `oneios-tool switches --json`), filterable, one click per value.
   3. **Treble / Android One:** a live card (mode, slot, dynamic `super`, FBE crypto, staged iKernel build,
-     `xnuhost`/`ikernel` PIDs) with `phone gsi probe`, telemetry, follow and pull; then six numbered sections routed
+     `xnuhost`/`ikernel` PIDs) with `phone gsi probe`, telemetry, follow and pull; then five numbered sections routed
      through `oneios-tool`: hardware & partition probe (`phone gsi probe`, `phone hw`, `bridgectl treble`), iOS 27.3
      (`24C69`) iKernel payload staging (`phone gsi stage`), host-side flashable iKernel GSI builder (`build gsi image`,
      no Gunyah, no Apple files), Fastboot/Fastbootd flasher and A/B slot manager (`phone gsi flash`, `install-slot-b`,
      `switch-ios`, `switch-android`, `mark-good`, `export-img`) whose partition writes stay disabled until **Arm
-     partition/slot writes** is on (`--reboot`, `--disable-verity`, and `--delete-product` are separate switches), the
-     live standalone iKernel launcher (`phone gsi standalone start|stop|status`), and the optional legacy non-PAC A64
-     table section (`a64 lower`, `a64 selftest`).
+     partition/slot writes** is on (`--reboot`, `--disable-verity`, and `--delete-product` are separate switches), and
+     the live standalone iKernel launcher (`phone gsi standalone start|stop|status`). Non-PAC ARMv8.0-8.2 devices are
+     handled natively by iKernel (`fwprep` shared-cache preparation plus on-demand instruction translation), so no
+     sidecar A64 patch table is required.
   4. **Build:** one-click `oneios-tool build all --profile 24C69 --with-ikernel` (fetch, kernel, guest components,
      iKernel, runtime package, and image), plus standalone `oneios-tool build ikernel`, `build gsi image`, `build
      runtime`, kernel/prelink, image and OneOS APK actions, plus the fast host tests

@@ -325,7 +325,7 @@ const ENTRIES: &[(&str, &str, Option<&str>, Action)] = &[
     ("Samsung / OneOS", "Switch, return, staging, the OneOS app, xnuhost.conf", Some("2"), Action::Tab(Tab::Samsung)),
     (
         "Treble / Android One",
-        "Probe, non-PAC table, standalone launcher, slot _b GSI",
+        "Probe, iKernel 27.3 GSI builder/flasher, standalone launcher",
         Some("3"),
         Action::Tab(Tab::Treble),
     ),

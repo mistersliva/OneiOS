@@ -136,9 +136,6 @@ pub enum Command {
         /// Optional xnuhost.conf override path on device
         #[arg(long)]
         conf: Option<String>,
-        /// Optional A64 patch table path on device (legacy hosted engine=xnu on ARMv8.0-8.2 only)
-        #[arg(long)]
-        table: Option<String>,
     },
 }
 
@@ -164,8 +161,8 @@ pub fn run(serial: Option<&str>, command: Command) -> Result<()> {
         Command::SwitchAndroid { reboot } => switch_slot(serial, "a", "0", "Android", reboot),
         Command::MarkGood => mark_good(serial),
         Command::ExportImg { out, raw } => export_img(serial, &out, raw),
-        Command::Standalone { action, engine, cpus, ram, conf, table } => {
-            standalone(serial, action, engine, cpus, ram.as_deref(), conf.as_deref(), table.as_deref())
+        Command::Standalone { action, engine, cpus, ram, conf } => {
+            standalone(serial, action, engine, cpus, ram.as_deref(), conf.as_deref())
         }
     }
 }
@@ -780,18 +777,11 @@ exit 1
     Ok(())
 }
 
-pub fn standalone_start_script(
-    engine: GsiEngine,
-    cpus: Option<u32>,
-    ram: Option<&str>,
-    conf: Option<&str>,
-    table: Option<&str>,
-) -> String {
+pub fn standalone_start_script(engine: GsiEngine, cpus: Option<u32>, ram: Option<&str>, conf: Option<&str>) -> String {
     let conf_path = conf.unwrap_or("/data/local/tmp/oneios/config/xnuhost.conf");
     let conf_explicit = if conf.is_some() { "1" } else { "0" };
     let cpus_s = cpus.map(|n| n.to_string()).unwrap_or_default();
     let ram_s = ram.unwrap_or("");
-    let table_s = table.unwrap_or("");
     let eng_s = engine.as_str();
     format!(
         r#"set -eu
@@ -801,7 +791,6 @@ ncpu="{cpus_s}"
 ram="{ram_s}"
 conf="{conf_path}"
 conf_explicit="{conf_explicit}"
-table="{table_s}"
 
 [ -x "$STAGE/runtime/bin/xnuhost" ] || {{ echo "gsi standalone: missing $STAGE/runtime/bin/xnuhost" >&2; exit 1; }}
 if [ "$engine" = "ikernel" ]; then
@@ -893,9 +882,6 @@ else
 	else
 		set -- "$@" --set ram-session-reserve=384M
 	fi
-	if [ -n "$table" ]; then
-		set -- "$@" --set "a64-table=$table"
-	fi
 fi
 if [ -f "$conf" ]; then
 	set -- "$@" --config "$conf"
@@ -933,7 +919,6 @@ fn standalone(
     cpus: Option<u32>,
     ram: Option<&str>,
     conf: Option<&str>,
-    table: Option<&str>,
 ) -> Result<()> {
     let adb = Adb::connect(serial)?;
     adb.need_root()?;
@@ -949,7 +934,7 @@ echo "Android framework / HWC:"
 getprop | grep -E "init\.svc\.(surfaceflinger|zygote|.*composer)" || true
 "#
         ),
-        StandaloneAction::Start => standalone_start_script(engine, cpus, ram, conf, table),
+        StandaloneAction::Start => standalone_start_script(engine, cpus, ram, conf),
         StandaloneAction::Stop => format!(
             r#"set -eu
 STAGE="{s}"
@@ -990,14 +975,22 @@ mod tests {
 
     #[test]
     fn standalone_start_defaults_to_ikernel_and_treble_takeover() {
-        let script = standalone_start_script(GsiEngine::Ikernel, None, None, None, None);
+        let script = standalone_start_script(GsiEngine::Ikernel, None, None, None);
         assert!(script.contains("--mode ikernel"));
         assert!(script.contains("--set session-mode=takeover"));
         assert!(script.contains("--set hw-backend=auto"));
         assert!(script.contains("--set hw-backend-fallback=1"));
         assert!(script.contains("ikernel-root=$STAGE/ikernel-root"));
+        assert!(!script.contains("a64-table"));
         assert!(!script.contains("scaling_governor"));
         assert!(!script.contains("max_pwrlevel"));
+    }
+
+    #[test]
+    fn standalone_start_omits_legacy_a64_table_for_xnu_engine() {
+        let script = standalone_start_script(GsiEngine::Xnu, Some(8), Some("2560M"), None);
+        assert!(script.contains("--mode takeover"));
+        assert!(!script.contains("a64-table"));
     }
 
     #[test]

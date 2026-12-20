@@ -31,7 +31,7 @@ pub fn page(s: &Studio, p: &Pal) -> El {
         .child(build_gsi(s, p))
         .child(gsi_flash_and_slots(s, p))
         .child(standalone(s, p))
-        .child(table(s, p));
+        .child(non_pac_note(p));
     col()
         .key("treble")
         .w_full()
@@ -431,24 +431,18 @@ fn standalone(s: &Studio, p: &Pal) -> El {
             btn(p, "sa-start", "Start iKernel (Treble Boot)", ButtonVariant::Contrast, Some(&ic::ARROW_RIGHT))
                 .on_press(|s: &mut Studio| {
                     let (cpus, ram) = (s.inputs.cpus.text.clone(), s.inputs.ram.text.clone());
-                    let spec = commands::treble_standalone(
-                        &s.paths,
-                        s.serial().as_deref(),
-                        "start",
-                        Some(&cpus),
-                        Some(&ram),
-                        None,
-                    );
+                    let spec =
+                        commands::treble_standalone(&s.paths, s.serial().as_deref(), "start", Some(&cpus), Some(&ram));
                     s.run_hub_res(spec)
                 }),
             btn(p, "sa-stop", "Stop and restore Android", ButtonVariant::Warning, Some(&ic::ARROW_LEFT)).on_press(
                 |s: &mut Studio| {
-                    let spec = commands::treble_standalone(&s.paths, s.serial().as_deref(), "stop", None, None, None);
+                    let spec = commands::treble_standalone(&s.paths, s.serial().as_deref(), "stop", None, None);
                     s.run_hub_res(spec)
                 },
             ),
             btn(p, "sa-status", "Status", ButtonVariant::GhostMuted, None).on_press(|s: &mut Studio| {
-                let spec = commands::treble_standalone(&s.paths, s.serial().as_deref(), "status", None, None, None);
+                let spec = commands::treble_standalone(&s.paths, s.serial().as_deref(), "status", None, None);
                 s.run_hub_res(spec)
             }),
         ],
@@ -462,52 +456,11 @@ fn standalone(s: &Studio, p: &Pal) -> El {
     )
 }
 
-fn table(s: &Studio, p: &Pal) -> El {
-    let fields = row()
-        .key("table-fields")
-        .w_full()
-        .gap(12.0)
-        .flex_wrap()
-        .child(labeled(
-            p,
-            "l-dsc",
-            "dyld_shared_cache_arm64e",
-            field(p, "in-dsc", &s.inputs.dsc_cache, "out/ios27-cache/...", |s: &mut Studio| &mut s.inputs.dsc_cache),
-        ))
-        .child(labeled(
-            p,
-            "l-tbl",
-            "Table output",
-            field(p, "in-tbl", &s.inputs.table_out, "out/treble/a64-patch-table.bin", |s: &mut Studio| {
-                &mut s.inputs.table_out
-            }),
-        ));
-    let body = col().w_full().gap(12.0).child(fields).child(actions(
-        "table-actions",
-        vec![
-            btn(p, "tb-gen", "Build the table", ButtonVariant::Neutral, Some(&ic::CODE)).on_press(|s: &mut Studio| {
-                let spec =
-                    commands::a64_lower_runtime_table(&s.paths, &s.inputs.dsc_cache.text, &s.inputs.table_out.text);
-                s.run_hub_res(spec)
-            }),
-            btn(p, "tb-stage", "Stage to the phone", ButtonVariant::GhostMuted, Some(&ic::DOWNLOAD)).on_press(
-                |s: &mut Studio| {
-                    let out = s.inputs.table_out.text.clone();
-                    let spec = commands::stage_a64_table(&s.paths, s.serial().as_deref(), &out);
-                    s.run_hub_res(spec)
-                },
-            ),
-            btn(p, "tb-self", "a64 selftest", ButtonVariant::GhostMuted, None).on_press(|s: &mut Studio| {
-                let spec = commands::a64_selftest(&s.paths);
-                s.run_hub(spec)
-            }),
-        ],
-    ));
-    section(
+fn non_pac_note(p: &Pal) -> El {
+    setup_card(
         p,
-        "tr-table",
-        "6. Optional: Non-PAC A64 table (legacy hosted XNU on ARMv8.0-8.2)",
-        "Only needed for legacy hosted-XNU boots on non-PAC CPUs (iKernel handles non-PAC emulation directly via isa_compat).",
-        body,
+        "treble-non-pac",
+        "Non-PAC ARMv8.0-8.2 devices",
+        "ARMv8.0-8.2 devices without hardware PAC are handled natively by iKernel (fwprep shared-cache preparation plus on-demand instruction translation). No sidecar A64 patch table is needed.",
     )
 }

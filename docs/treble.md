@@ -162,11 +162,14 @@ without walking sysfs).
   zero-LineageOS standalone Project Treble GSI mode (`scripts/treble/build-gsi.sh` on slot `_b`, live root USB `adb`
   via `configfs=1`, KMS `720x1560@60`, KGSL SVM 3D Metal on Adreno 610v1, iOS 27.2.1 `24B156` to Apple logo /
   `SpringBoard` -> `PosterBoard`; see [laurel-sprout.md](laurel-sprout.md) section 7).
-- **Open on the Mi A3 (2026-12-01):** the `24B156` boot draws its first frame at +223 s but stays slow and unresponsive
-  for hours (`thermal: host CPU 324% (sys 292%)`, `lsd` about 100%). Most likely (inferred from the host `sys` time, not counted) a `SIGILL` storm into the task stub's
-  in-stub emulation. The fix lowers shared-cache dylib page 0 past its load commands, in xnuhost and in the `A64T` table,
-  and adds `stub-fast` / `dsc-header pages lowered` counters to the `non-pac-emu:` line. It is host-tested only, not
-  booted: see [laurel-sprout.md](laurel-sprout.md) section 7, last part.
+- **Historical (legacy hosted-XNU, superseded by iKernel — 2026-12-01):** on the Mi A3, the legacy hosted-XNU
+  `24B156` boot drew its first frame at +223 s but stayed slow and unresponsive for hours (`thermal: host CPU 324%
+  (sys 292%)`, `lsd` about 100%), most likely from a `SIGILL` storm into the task stub's in-stub emulation. The legacy
+  hosted-XNU fix lowered shared-cache dylib page 0 past its load commands in xnuhost and in the `A64T` table, and added
+  `stub-fast` / `dsc-header pages lowered` counters to `non-pac-emu:`. For iOS 27.3 (`24C69`) Treble GSIs, the legacy
+  hosted-XNU `a64-table` / `a64-patch-table.bin` (`A64T`) mechanism is retired and superseded by iKernel's native
+  non-PAC ARMv8.0-8.2 translation pipeline (see section 7 below; legacy Mi A3 history in
+  [laurel-sprout.md](laurel-sprout.md) section 7).
 - **Mi A3 resets at the home screen (2026-12-01, phone-booted):** with that fix the boot reached SpringBoard in about
   89 s (was about 188 s), but Linux reset twice about 4 minutes in, while the home screen's GPU buffers grew:
   `reboot,tz-xpu-uio`, after `kgsl ... GPU PAGE FAULT ... name=xnuhost` (UCHE: SP) in the pstore console; then
@@ -287,19 +290,50 @@ oneios-tool phone gsi switch-android [--reboot]
 oneios-tool phone gsi mark-good
 ```
 
-### Key iKernel + Treble Runtime Fixes for 27.3 (`24C69`) GSIs (Host-Tested, Not Yet Phone-Booted)
+### Native iKernel Non-PAC ARMv8.0-8.2 Translation Pipeline
+
+On ARMv8.0-8.2 devices without hardware Pointer Authentication (such as Snapdragon 665 / SM6125 on Xiaomi Mi A3),
+iKernel handles non-PAC execution natively without any sidecar `a64-table` / `a64-patch-table.bin` file (the legacy
+hosted-XNU `A64T` flow has been removed from Treble init, `oneios-tool phone gsi standalone`, and `oneios-gui`):
+
+- **`oneios-fwprep` shared-cache preparation**: runs `no_pauth` PAC/BTI stripping, `ldar` lowering for ARMv8.0-8.2
+  targets (including Android host builds), and the `no_lse2` `objc_msgSend` patch for CPUs lacking `FEAT_LSE2`.
+- **Runtime `plain_forms` first-trap executable page rewriter**: replaces trapping PAC, BTI, and `LDAPR` instructions in
+  place on the first fault so subsequent executions run directly at native speed without repeated `SIGILL` traps.
+- **On-demand `patch_pacga` + `is_pacga_branch` stub pool**: rewrites `PACGA` instructions on demand into branches to a
+  stub pool across both dyld shared-cache mappings and standalone Mach-O images.
+- **`isa_compat` instruction & kernel compatibility layer**: emulates `FEAT_FP16` (`HWCAP_FPHP`), `FEAT_SHA3`, ARMv8.1
+  LSE atomics, ARMv8.4 RCpc2 (`LDAPUR`/`STLUR`), and `SB`/`DIT`/`DC CVAP`, and provides a Linux < 5.9 `close_range`
+  fallback for older Treble kernels (e.g. Linux 4.14/4.19).
+
+### Treble GPU & KMS Acceleration Path for iOS 27.3 (`24C69`)
+
+- **Wire v3 graphics stack**: guest `reims-graphics.bundle` (`wire-version-3`) talks over `@oneios-ikernel-gpu` to
+  `ikernel-gpuhost`, backed by `libidroid_vulkan.so` (`vulkan_shim.c` + `vulkan_adapt.c`).
+- **KMS modifier query & linear scanout fallback**: queries `DRM_CAP_ADDFB2_MODIFIERS` and defaults to linear scanout
+  (`IKERNEL_SCANOUT_UBWC=0`) on non-S24 or non-modifier KMS drivers, with automatic linear reallocation fallback if the
+  KMS driver rejects a buffer modifier. Galaxy S24 Ultra keeps its UBWC default unchanged.
+- **Linux 4.14/4.19 zero-copy `Present::Flip` scanout**: imports DMA-BUF buffers directly for KMS scanout on older
+  Android kernels using `in_fence_fd` `poll` synchronization followed by `DRM_IOCTL_MODE_PAGE_FLIP`.
+- **Non-Adreno Treble GPUs & Vulkan 1.1/1.2 ICDs**: allows PanVK (`libvulkan_panfrost.so`) without requiring
+  `/dev/kgsl-3d0`, supports `--adapt` (`ikernel-gpu-adapt=1` -> `IDROID_VULKAN_ADAPT=1`) for Vulkan 1.1/1.2 vendor
+  ICDs via `vulkan_adapt.c`, and uses a `GraphicBufferMapper::getPixelFormatModifier` fallback in `scanout_window`.
+
+### Key iKernel + Treble Runtime Fixes for 27.3 (`24C69`) GSIs (Host-Tested Only, Not Yet Phone-Booted)
 
 - **FBE & AIDL Composer Init (`scripts/treble/oneios-treble.rc`, `oneios-treble-init.sh`)**: triggers cleanly on both
   FBE-encrypted (`ro.crypto.state=encrypted`) and unencrypted devices (replacing the old `on nonencrypted`-only hook),
   stops both HIDL (`hwcomposer-2-*`) and Android 13–17 AIDL (`hwcomposer-3`, `graphics.composer-3`,
   `qti.hardware.display.composer-service`, `samsung.hardware.graphics.composer`) composers, sets `oom_score_adjust 0`,
   binds USB configfs ADB dynamically across non-`g1`/`b.1` gadgets, strips crash-looping `lmkd.rc` and Gunyah's
-  `com.android.virt` APEX, and launches `xnuhost --mode ikernel` directly without hosted `image/manifest.json`.
+  `com.android.virt` APEX, and launches `xnuhost --mode ikernel` directly without hosted `image/manifest.json` or
+  legacy `a64-table`.
 - **Non-Adreno GPU & Stripped-GSI Support (`runtime/xnuhost/src/ikernel_host/`, `runtime/ikernel-gpuhost/src/ndk.rs`)**:
-  gates Mesa Turnip (`libvulkan_freedreno.so`) + `TU_DEBUG=nocb` on `/dev/kgsl-3d0` so Mali, Exynos Xclipse, MediaTek,
-  and PowerVR Treble devices cleanly use their vendor Vulkan ICD; sets `IKERNEL_SCANOUT_UBWC=0` when `/dev/kgsl-3d0` is
-  absent so gralloc allocates verifiable linear scanout buffers (`CPU_READ_RARELY`); makes `libmediandk.so` optional
-  for direct `ScanoutWindow` KMS scanout; enables shader cache env on all Android hosts.
+  gates Mesa Turnip (`libvulkan_freedreno.so`) + `TU_DEBUG=nocb` on `/dev/kgsl-3d0` (while permitting PanVK
+  `libvulkan_panfrost.so` without `/dev/kgsl-3d0`) so Mali, Exynos Xclipse, MediaTek, and PowerVR Treble devices
+  cleanly use their vendor or Mesa Vulkan ICD; sets `IKERNEL_SCANOUT_UBWC=0` when `/dev/kgsl-3d0` is absent or KMS lacks
+  `DRM_CAP_ADDFB2_MODIFIERS` so gralloc allocates verifiable linear scanout buffers (`CPU_READ_RARELY`); makes
+  `libmediandk.so` optional for direct `ScanoutWindow` KMS scanout; enables shader cache env on all Android hosts.
 - **Treble Hardware Defaults & Dynamic PPI**: unlisted non-Samsung Treble phones default to `hw-backend=treble` with
   `hw-backend-fallback=1` across all bridges while keeping Galaxy S24 Ultra (`SM-S928`) defaults 100% unchanged;
   `ikernel-ppi` auto-computes from DRM connector physical `mm_width`/`mm_height` when unset; `battery` and `thermal`
@@ -311,7 +345,8 @@ oneios-tool phone gsi mark-good
   `ThermalAlsLink` in `session-mode=takeover` (standalone GSI and OneOS takeover alike), requesting return and
   latching a 60% CPU ceiling (`uclamp.max = 614`) at >= 55.0 °C battery temperature even when the case is cool or
   another cap is active.
-- **Validation status**: All Rust unit/integration suites passed on the Linux build host (not yet booted on a phone;
-  no ADB device attached during this build). Proof lines on first Treble phone boot: `ikernel: cpus=... ram=all`,
-  `ikernel: hw backends: ... treble`, `memory: oom_score_adj ... raised to 0`, `gpu-host: listening on
-  @oneios-ikernel-gpu`, `BootedOSVersion = 24C69`, `guest ready: first frame`.
+- **Validation status**: **Host-tested only, not yet phone-booted** on Xiaomi Mi A3 (`laurel_sprout`) or Galaxy S24
+  Ultra (`SM-S928`). All Rust unit and integration test suites pass on the Linux build host; no phone was booted for
+  these iKernel 27.3 Treble non-PAC and GPU/KMS changes. Expected proof lines on first Treble phone boot:
+  `ikernel: cpus=... ram=all`, `ikernel: hw backends: ... treble`, `memory: oom_score_adj ... raised to 0`,
+  `gpu-host: listening on @oneios-ikernel-gpu`, `BootedOSVersion = 24C69`, `guest ready: first frame`.
