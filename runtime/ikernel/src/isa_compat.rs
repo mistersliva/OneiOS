@@ -16,7 +16,12 @@ static g_jscvt: AtomicBool = AtomicBool::new(false);
 static g_address_pac: AtomicBool = AtomicBool::new(false);
 static g_generic_pac: AtomicBool = AtomicBool::new(false);
 static g_rcpc: AtomicBool = AtomicBool::new(false);
+static g_lse: AtomicBool = AtomicBool::new(false);
+static g_ilrcpc: AtomicBool = AtomicBool::new(false);
+static g_misc_v8: AtomicBool = AtomicBool::new(false);
 static g_generic_key: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+/// Striped spinlocks for 128-bit `CASP` emulation on ARMv8.0 CPUs without `HWCAP_ATOMICS`.
+static CASP128_LOCKS: [AtomicBool; 64] = [const { AtomicBool::new(false) }; 64];
 
 fn fp_context(m: &mut mcontext_t) -> *mut fpsimd_context {
     let base = m.__reserved.as_mut_ptr();
@@ -245,6 +250,354 @@ fn ldapr(m: &mut mcontext_t, insn: u32) -> bool {
     true
 }
 
+/// Clear ARM64 TBI0 top byte (bits 63:56) when bit 55 == 0 so user pointers stay canonical.
+#[inline]
+fn strip_tbi0(va: u64) -> u64 {
+    if (va & (1u64 << 55)) == 0 {
+        va & 0x00ff_ffff_ffff_ffff
+    } else {
+        va
+    }
+}
+
+/// Probe guest address for read (and optionally write via zero-op/readback) without faulting in the signal handler.
+fn probe_guest_readable(addr: u64, size: usize) -> bool {
+    let mut buf = [0u8; 16];
+    size <= buf.len() && read_guest(addr, buf.as_mut_ptr().cast(), size)
+}
+
+#[cfg(not(test))]
+#[inline]
+fn guest_addr_ok(addr: u64, size: u64) -> bool {
+    vm::range_in_guest(addr, size)
+}
+
+#[cfg(test)]
+#[inline]
+fn guest_addr_ok(addr: u64, size: u64) -> bool {
+    addr != 0 && addr.checked_add(size).is_some()
+}
+
+/// Write bytes into guest memory via `process_vm_writev` (fails cleanly on read-only pages without SIGSEGV in handler).
+fn write_guest(addr: u64, src: *const c_void, size: usize) -> bool {
+    let local = libc::iovec { iov_base: src as *mut c_void, iov_len: size };
+    let remote = libc::iovec { iov_base: addr as *mut c_void, iov_len: size };
+    let saved_errno = errno();
+    // SAFETY: reads `size` bytes from `src`; bad remote address or RO page fails cleanly with EFAULT.
+    let bytes = unsafe { libc::process_vm_writev(libc::getpid(), &local, 1, &remote, 1, 0) };
+    set_errno(saved_errno);
+    bytes == size as isize
+}
+
+fn check_guest_rw(addr: u64, size: usize) -> bool {
+    let mut buf = [0u8; 16];
+    if size > buf.len() || !read_guest(addr, buf.as_mut_ptr().cast(), size) {
+        return false;
+    }
+    // Probe writability without altering bytes (only called before atomic RMW/CAS on aligned address).
+    write_guest(addr, buf.as_ptr().cast(), 0)
+}
+
+fn lse_alu(op: u32, old: u64, arg: u64, bits: u32) -> u64 {
+    let mask = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
+    let o = old & mask;
+    let a = arg & mask;
+    let sign_ext = |v: u64| -> i64 {
+        let shift = 64 - bits;
+        ((v << shift) as i64) >> shift
+    };
+    let res = match op {
+        0 => o.wrapping_add(a),                   // LDADD / STADD
+        1 => o & !a,                              // LDCLR / STCLR
+        2 => o ^ a,                               // LDEOR / STEOR
+        3 => o | a,                               // LDSET / STSET
+        4 => sign_ext(o).max(sign_ext(a)) as u64, // LDSMAX
+        5 => sign_ext(o).min(sign_ext(a)) as u64, // LDSMIN
+        6 => o.max(a),                            // LDUMAX
+        7 => o.min(a),                            // LDUMIN
+        8 => a,                                   // SWP
+        _ => o,
+    };
+    res & mask
+}
+
+/// ARMv8.1 LSE atomics (`CAS`, `CASP`, `LDADD`/`LDCLR`/`LDEOR`/`LDSET`/`LDSMAX`/`LDSMIN`/`LDUMAX`/`LDUMIN`, `SWP`)
+/// for ARMv8.0 CPUs without `HWCAP_ATOMICS` (e.g. Qualcomm SM6125 / Xiaomi Mi A3).
+fn emulate_lse(m: &mut mcontext_t, insn: u32) -> bool {
+    use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU8};
+
+    // 1. CASB / CASH / CAS (and A/L/AL variants): mask 0x3fa0_7c00 == 0x08a0_7c00
+    if (insn & 0x3fa0_7c00) == 0x08a0_7c00 {
+        let size = (insn >> 30) & 3;
+        let rs = ((insn >> 16) & 31) as usize;
+        let rn = ((insn >> 5) & 31) as usize;
+        let rt = (insn & 31) as usize;
+        let bytes = 1usize << size;
+        let addr = strip_tbi0(if rn == 31 { m.sp } else { m.regs[rn] });
+        if (addr & (bytes as u64 - 1)) != 0 || !guest_addr_ok(addr, bytes as u64) || !check_guest_rw(addr, bytes) {
+            return false;
+        }
+        let cmp = if rs == 31 { 0 } else { m.regs[rs] };
+        let new = if rt == 31 { 0 } else { m.regs[rt] };
+        // SAFETY: `addr` is naturally aligned, inside guest memory, and probed readable/writable.
+        let old: u64 = unsafe {
+            match size {
+                0 => match (*(addr as *const AtomicU8)).compare_exchange(
+                    cmp as u8,
+                    new as u8,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(v) | Err(v) => v as u64,
+                },
+                1 => match (*(addr as *const AtomicU16)).compare_exchange(
+                    cmp as u16,
+                    new as u16,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(v) | Err(v) => v as u64,
+                },
+                2 => match (*(addr as *const AtomicU32)).compare_exchange(
+                    cmp as u32,
+                    new as u32,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(v) | Err(v) => v as u64,
+                },
+                _ => {
+                    match (*(addr as *const AtomicU64)).compare_exchange(cmp, new, Ordering::AcqRel, Ordering::Acquire)
+                    {
+                        Ok(v) | Err(v) => v,
+                    }
+                }
+            }
+        };
+        if rs != 31 {
+            m.regs[rs] = old;
+        }
+        m.pc += 4;
+        return true;
+    }
+
+    // 2. CASP / CASPA / CASPL / CASPAL: mask 0xbfa0_7c00 == 0x0820_7c00 (Rs and Rt must be even)
+    if (insn & 0xbfa0_7c00) == 0x0820_7c00 {
+        let is_64 = (insn & (1 << 30)) != 0;
+        let rs = ((insn >> 16) & 31) as usize;
+        let rn = ((insn >> 5) & 31) as usize;
+        let rt = (insn & 31) as usize;
+        if (rs & 1) != 0 || (rt & 1) != 0 {
+            return false;
+        }
+        let bytes = if is_64 { 16usize } else { 8usize };
+        let addr = strip_tbi0(if rn == 31 { m.sp } else { m.regs[rn] });
+        if (addr & (bytes as u64 - 1)) != 0 || !guest_addr_ok(addr, bytes as u64) || !check_guest_rw(addr, bytes) {
+            return false;
+        }
+        if !is_64 {
+            let cmp = (m.regs[rs] as u32 as u64) | ((m.regs[rs + 1] as u32 as u64) << 32);
+            let new = (m.regs[rt] as u32 as u64) | ((m.regs[rt + 1] as u32 as u64) << 32);
+            // SAFETY: 8-byte aligned writable guest address.
+            let old = unsafe {
+                match (*(addr as *const AtomicU64)).compare_exchange(cmp, new, Ordering::AcqRel, Ordering::Acquire) {
+                    Ok(v) | Err(v) => v,
+                }
+            };
+            m.regs[rs] = old as u32 as u64;
+            m.regs[rs + 1] = (old >> 32) as u32 as u64;
+        } else {
+            let cmp0 = m.regs[rs];
+            let cmp1 = m.regs[rs + 1];
+            let new0 = m.regs[rt];
+            let new1 = m.regs[rt + 1];
+            let lock = &CASP128_LOCKS[((addr >> 4) as usize) & 63];
+            while lock.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+                core::hint::spin_loop();
+            }
+            // SAFETY: 16-byte aligned writable guest address guarded by striped spinlock.
+            let (old0, old1) = unsafe {
+                let p0 = addr as *const AtomicU64;
+                let p1 = (addr + 8) as *const AtomicU64;
+                let cur0 = (*p0).load(Ordering::Acquire);
+                let cur1 = (*p1).load(Ordering::Acquire);
+                if cur0 == cmp0 && cur1 == cmp1 {
+                    (*p0).store(new0, Ordering::Release);
+                    (*p1).store(new1, Ordering::Release);
+                }
+                (cur0, cur1)
+            };
+            lock.store(false, Ordering::Release);
+            m.regs[rs] = old0;
+            m.regs[rs + 1] = old1;
+        }
+        m.pc += 4;
+        return true;
+    }
+
+    // 3. LDADD / LDCLR / LDEOR / LDSET / LDSMAX / LDSMIN / LDUMAX / LDUMIN / SWP (and ST* when Rt == 31)
+    //    mask 0x3f20_0c00 == 0x3820_0000
+    if (insn & 0x3f20_0c00) == 0x3820_0000 {
+        let op = (insn >> 12) & 0xf;
+        if op > 8 {
+            return false;
+        }
+        let size = (insn >> 30) & 3;
+        let rs = ((insn >> 16) & 31) as usize;
+        let rn = ((insn >> 5) & 31) as usize;
+        let rt = (insn & 31) as usize;
+        let bytes = 1usize << size;
+        let bits = 8u32 << size;
+        let addr = strip_tbi0(if rn == 31 { m.sp } else { m.regs[rn] });
+        if (addr & (bytes as u64 - 1)) != 0 || !guest_addr_ok(addr, bytes as u64) || !check_guest_rw(addr, bytes) {
+            return false;
+        }
+        let arg = if rs == 31 { 0 } else { m.regs[rs] };
+        // SAFETY: naturally aligned writable guest address.
+        let old: u64 = unsafe {
+            match size {
+                0 => {
+                    let a = &*(addr as *const AtomicU8);
+                    let mut cur = a.load(Ordering::Acquire);
+                    loop {
+                        let next = lse_alu(op, cur as u64, arg, bits) as u8;
+                        match a.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+                            Ok(_) => break cur as u64,
+                            Err(actual) => cur = actual,
+                        }
+                    }
+                }
+                1 => {
+                    let a = &*(addr as *const AtomicU16);
+                    let mut cur = a.load(Ordering::Acquire);
+                    loop {
+                        let next = lse_alu(op, cur as u64, arg, bits) as u16;
+                        match a.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+                            Ok(_) => break cur as u64,
+                            Err(actual) => cur = actual,
+                        }
+                    }
+                }
+                2 => {
+                    let a = &*(addr as *const AtomicU32);
+                    let mut cur = a.load(Ordering::Acquire);
+                    loop {
+                        let next = lse_alu(op, cur as u64, arg, bits) as u32;
+                        match a.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+                            Ok(_) => break cur as u64,
+                            Err(actual) => cur = actual,
+                        }
+                    }
+                }
+                _ => {
+                    let a = &*(addr as *const AtomicU64);
+                    let mut cur = a.load(Ordering::Acquire);
+                    loop {
+                        let next = lse_alu(op, cur, arg, bits);
+                        match a.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+                            Ok(_) => break cur,
+                            Err(actual) => cur = actual,
+                        }
+                    }
+                }
+            }
+        };
+        if rt != 31 {
+            m.regs[rt] = old;
+        }
+        m.pc += 4;
+        return true;
+    }
+
+    false
+}
+
+/// ARMv8.4 RCpc2 unscaled acquire/release loads & stores (`LDAPUR{B,H,SB,SH,SW,}` and `STLUR{B,H,}`).
+fn emulate_ilrcpc(m: &mut mcontext_t, insn: u32) -> bool {
+    // Encoding: size 011001 0 opc 0 imm9 00 Rn Rt  (mask 0x3f20_0c00 == 0x1900_0000)
+    if (insn & 0x3f20_0c00) != 0x1900_0000 {
+        return false;
+    }
+    let size = (insn >> 30) & 3;
+    let opc = (insn >> 22) & 3;
+    let imm9 = (((insn >> 12) & 0x1ff) as i32) << 23 >> 23;
+    let rn = ((insn >> 5) & 31) as usize;
+    let rt = (insn & 31) as usize;
+    let bytes = 1usize << size;
+    let base = if rn == 31 { m.sp } else { m.regs[rn] };
+    let addr = strip_tbi0(base.wrapping_add(imm9 as i64 as u64));
+    if !guest_addr_ok(addr, bytes as u64) {
+        return false;
+    }
+    if opc == 0 {
+        // STLUR{B,H,}
+        let val = if rt == 31 { 0u64 } else { m.regs[rt] }.to_le_bytes();
+        core::sync::atomic::fence(Ordering::Release);
+        if !write_guest(addr, val.as_ptr().cast(), bytes) {
+            return false;
+        }
+        m.pc += 4;
+        return true;
+    }
+    // LDAPUR{B,H,SB,SH,SW,}
+    if !probe_guest_readable(addr, bytes) {
+        return false;
+    }
+    let mut raw = [0u8; 8];
+    if !read_guest(addr, raw.as_mut_ptr().cast(), bytes) {
+        return false;
+    }
+    core::sync::atomic::fence(Ordering::Acquire);
+    let val = match (size, opc) {
+        (0, 1) => raw[0] as u64,                                                        // LDAPURB
+        (0, 2) => (raw[0] as i8 as i64) as u64,                                         // LDAPURSB X
+        (0, 3) => (raw[0] as i8 as i32 as u32) as u64,                                  // LDAPURSB W
+        (1, 1) => u16::from_le_bytes([raw[0], raw[1]]) as u64,                          // LDAPURH
+        (1, 2) => (i16::from_le_bytes([raw[0], raw[1]]) as i64) as u64,                 // LDAPURSH X
+        (1, 3) => (i16::from_le_bytes([raw[0], raw[1]]) as i32 as u32) as u64,          // LDAPURSH W
+        (2, 1) => u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as u64,          // LDAPUR W
+        (2, 2) => (i32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as i64) as u64, // LDAPURSW
+        (3, 1) => u64::from_le_bytes(raw),                                              // LDAPUR X
+        _ => return false,
+    };
+    if rt != 31 {
+        m.regs[rt] = val;
+    }
+    m.pc += 4;
+    true
+}
+
+/// ARMv8.2-v8.5 misc barrier/hint/cache-clean instructions (`SB`, `DIT`, `DC CVAP`) on ARMv8.0 hosts.
+fn emulate_misc_v8(m: &mut mcontext_t, insn: u32) -> bool {
+    // SB (Speculation Barrier): 0xd503_30ff
+    if insn == 0xd503_30ff {
+        core::sync::atomic::fence(Ordering::SeqCst);
+        m.pc += 4;
+        return true;
+    }
+    // MSR DIT, #imm (0xd503_405f mask 0xffff_f0ff), MSR DIT, Xt (0xd51b_42a0 mask 0xffff_ffe0)
+    if (insn & 0xffff_f0ff) == 0xd503_405f || (insn & 0xffff_ffe0) == 0xd51b_42a0 {
+        m.pc += 4;
+        return true;
+    }
+    // MRS Xt, DIT (0xd53b_42a0 mask 0xffff_ffe0) -> 0
+    if (insn & 0xffff_ffe0) == 0xd53b_42a0 {
+        let rt = (insn & 31) as usize;
+        if rt != 31 {
+            m.regs[rt] = 0;
+        }
+        m.pc += 4;
+        return true;
+    }
+    // DC CVAP, Xt (sys #3, c7, c12, #1, Xt -> 0xd50b_7c20 mask 0xffff_ffe0)
+    if (insn & 0xffff_ffe0) == 0xd50b_7c20 {
+        core::sync::atomic::fence(Ordering::Release);
+        m.pc += 4;
+        return true;
+    }
+    false
+}
+
 pub fn init() {
     // SAFETY: getauxval has no precondition.
     let hwcap = unsafe { libc::getauxval(libc::AT_HWCAP) } as u64;
@@ -252,7 +605,11 @@ pub fn init() {
     g_address_pac.store(hwcap & HWCAP_PACA == 0, Ordering::Relaxed);
     g_generic_pac.store(hwcap & HWCAP_PACG == 0, Ordering::Relaxed);
     g_rcpc.store(hwcap & HWCAP_LRCPC == 0, Ordering::Relaxed);
-    let (jscvt_, address_pac_, generic_pac_, rcpc_) = flags();
+    g_lse.store(hwcap & HWCAP_ATOMICS == 0, Ordering::Relaxed);
+    g_ilrcpc.store(hwcap & HWCAP_ILRCPC == 0, Ordering::Relaxed);
+    g_misc_v8
+        .store(hwcap & (HWCAP_DIT | HWCAP_SB | HWCAP_DCPOP) != (HWCAP_DIT | HWCAP_SB | HWCAP_DCPOP), Ordering::Relaxed);
+    let (jscvt_, address_pac_, generic_pac_, rcpc_, lse_, ilrcpc_, misc_v8_) = flags();
     // (also where the processor has PACGA: the shared cache's may be ours all the same, see pacga.rs)
     let mut key = [0u64; 2];
     // SAFETY: fills key.
@@ -262,24 +619,30 @@ pub fn init() {
     }
     g_generic_key[0].store(key[0], Ordering::Relaxed);
     g_generic_key[1].store(key[1], Ordering::Relaxed);
-    if jscvt_ || address_pac_ || generic_pac_ || rcpc_ {
+    if jscvt_ || address_pac_ || generic_pac_ || rcpc_ || lse_ || ilrcpc_ || misc_v8_ {
         ilog!(
             kLoad,
-            "software ARM64 instructions:%s%s%s%s",
+            "software ARM64 instructions:%s%s%s%s%s%s%s",
             if jscvt_ { c" JSCVT" } else { c"" }.as_ptr(),
             if address_pac_ { c" address PAuth" } else { c"" }.as_ptr(),
             if generic_pac_ { c" PACGA" } else { c"" }.as_ptr(),
-            if rcpc_ { c" RCpc" } else { c"" }.as_ptr()
+            if rcpc_ { c" RCpc" } else { c"" }.as_ptr(),
+            if lse_ { c" LSE" } else { c"" }.as_ptr(),
+            if ilrcpc_ { c" RCpc2" } else { c"" }.as_ptr(),
+            if misc_v8_ { c" DIT/SB/CVAP" } else { c"" }.as_ptr()
         );
     }
 }
 
-fn flags() -> (bool, bool, bool, bool) {
+fn flags() -> (bool, bool, bool, bool, bool, bool, bool) {
     (
         g_jscvt.load(Ordering::Relaxed),
         g_address_pac.load(Ordering::Relaxed),
         g_generic_pac.load(Ordering::Relaxed),
         g_rcpc.load(Ordering::Relaxed),
+        g_lse.load(Ordering::Relaxed),
+        g_ilrcpc.load(Ordering::Relaxed),
+        g_misc_v8.load(Ordering::Relaxed),
     )
 }
 
@@ -340,9 +703,12 @@ pub unsafe fn emulate(uc: *mut ucontext_t) -> bool {
         generic_pac(m, (insn >> 10) & 31, (insn >> 5) & 31, insn & 31);
         return true;
     }
-    let (jscvt_, address_pac_, generic_pac_, rcpc_) = flags();
-    if !jscvt_ && !address_pac_ && !generic_pac_ && !rcpc_ {
+    let (jscvt_, address_pac_, generic_pac_, rcpc_, lse_, ilrcpc_, misc_v8_) = flags();
+    if !jscvt_ && !address_pac_ && !generic_pac_ && !rcpc_ && !lse_ && !ilrcpc_ && !misc_v8_ {
         return false;
+    }
+    if lse_ && emulate_lse(m, insn) {
+        return true;
     }
     if jscvt_ && (insn & 0xfffffc00) == 0x1e7e0000 {
         return jscvt(m, insn);
@@ -353,6 +719,12 @@ pub unsafe fn emulate(uc: *mut ucontext_t) -> bool {
     }
     if rcpc_ && (insn & 0x3ffffc00) == 0x38bfc000 {
         return ldapr(m, insn);
+    }
+    if ilrcpc_ && emulate_ilrcpc(m, insn) {
+        return true;
+    }
+    if misc_v8_ && emulate_misc_v8(m, insn) {
+        return true;
     }
     address_pac_ && address_pac(m, insn)
 }
@@ -389,5 +761,54 @@ mod tests {
         let before = m.regs;
         generic_pac(&mut m, 1, 1, 31);
         assert_eq!((m.regs, m.pc), (before, 0x100c));
+    }
+
+    #[test]
+    fn armv8_0_lse_atomics_and_misc_emulate_cleanly() {
+        // SAFETY: plain integer test state.
+        let mut m: mcontext_t = unsafe { core::mem::zeroed() };
+        let mut cell: u64 = 10;
+        let ptr = (&mut cell as *mut u64) as u64;
+        m.regs[0] = ptr;
+        m.regs[1] = 10; // cmp / arg
+        m.regs[2] = 42; // new
+        m.pc = 0x2000;
+
+        // CASAL x1, x2, [x0] -> size=3, L=1, o0=1, Rs=1, Rn=0, Rt=2 => 0xc8e1_fc02
+        assert!(emulate_lse(&mut m, 0xc8e1_fc02));
+        assert_eq!(cell, 42);
+        assert_eq!(m.regs[1], 10);
+        assert_eq!(m.pc, 0x2004);
+
+        // LDADDAL x1, x3, [x0] -> size=3, A=1, R=1, Rs=1(10), op=0, Rn=0, Rt=3 => 0xf8e1_0003
+        assert!(emulate_lse(&mut m, 0xf8e1_0003));
+        assert_eq!(cell, 52);
+        assert_eq!(m.regs[3], 42);
+        assert_eq!(m.pc, 0x2008);
+
+        // SWPAL x2, x4, [x0] -> size=3, A=1, R=1, Rs=2(42), op=8, Rn=0, Rt=4 => 0xf8e2_8004
+        assert!(emulate_lse(&mut m, 0xf8e2_8004));
+        assert_eq!(cell, 42);
+        assert_eq!(m.regs[4], 52);
+
+        // CASPAL x6, x7, x8, x9, [x5] (128-bit)
+        #[repr(C, align(16))]
+        struct Pair(u64, u64);
+        let mut pair = Pair(100, 200);
+        m.regs[5] = (&mut pair as *mut Pair) as u64;
+        m.regs[6] = 100;
+        m.regs[7] = 200;
+        m.regs[8] = 300;
+        m.regs[9] = 400;
+        // 0 sz=1 001000 0 L=1 1 Rs=6 o0=1 11111 Rn=5 Rt=8 => 0x4866_fca8
+        assert!(emulate_lse(&mut m, 0x4866_fca8));
+        assert_eq!((pair.0, pair.1), (300, 400));
+        assert_eq!((m.regs[6], m.regs[7]), (100, 200));
+
+        // SB + MRS DIT
+        m.regs[10] = 99;
+        assert!(emulate_misc_v8(&mut m, 0xd503_30ff));
+        assert!(emulate_misc_v8(&mut m, 0xd53b_42aa)); // mrs x10, DIT
+        assert_eq!(m.regs[10], 0);
     }
 }

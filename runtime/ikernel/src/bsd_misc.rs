@@ -281,16 +281,67 @@ extern "C" fn fileport_keeper(arg: *mut libc::c_void) -> *mut libc::c_void {
     serve_fileports(arg as c_int, FILEPORT_LIMIT)
 }
 
+/// Close every fd `>= 3` except `keep` in the calling thread's private fd table.
+/// Used as a Linux < 5.9 fallback when `SYS_close_range` returns `ENOSYS` (e.g. Android 4.14 kernels).
+unsafe fn close_other_fds_fallback(keep: c_int) -> c_int {
+    // SAFETY: unsharing the thread's fd table isolates subsequent closes from sibling threads.
+    if unsafe { libc::unshare(libc::CLONE_FILES) } != 0 {
+        return errno();
+    }
+    let dir = unsafe { libc::opendir(c"/proc/self/fd".as_ptr()) };
+    if !dir.is_null() {
+        let dir_fd = unsafe { libc::dirfd(dir) };
+        let mut to_close = Vec::new();
+        loop {
+            let ent = unsafe { libc::readdir(dir) };
+            if ent.is_null() {
+                break;
+            }
+            let name = unsafe { core::ffi::CStr::from_ptr((*ent).d_name.as_ptr()) };
+            if let Ok(s) = name.to_str() {
+                if let Ok(fd) = s.parse::<c_int>() {
+                    if fd >= 3 && fd != keep && fd != dir_fd {
+                        to_close.push(fd);
+                    }
+                }
+            }
+        }
+        unsafe { libc::closedir(dir) };
+        for fd in to_close {
+            unsafe { libc::close(fd) };
+        }
+        return 0;
+    }
+    let mut lim = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    let max_fd = if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) } == 0 {
+        (lim.rlim_cur as c_int).clamp(3, 4096)
+    } else {
+        1024
+    };
+    for fd in 3..max_fd {
+        if fd != keep {
+            unsafe { libc::close(fd) };
+        }
+    }
+    0
+}
+
 fn serve_fileports(socket: c_int, capacity: usize) -> *mut libc::c_void {
     // Make a private fd table before accepting any rights. Even launchd's
     // children and concurrent spawn file actions cannot inherit or close them.
     const CLOSE_RANGE_UNSHARE: u32 = 2;
     // SAFETY: close_range with UNSHARE atomically separates this thread. The
     // second call can only close entries in the private copy, never the channel.
+    // On Linux < 5.9 (e.g. 4.14 Treble kernels), fall back to unshare(CLONE_FILES) + /proc/self/fd.
     let status = unsafe {
-        if libc::syscall(libc::SYS_close_range, socket as u32 + 1, u32::MAX, CLOSE_RANGE_UNSHARE) != 0
-            || (socket > 3 && libc::syscall(libc::SYS_close_range, 3u32, socket as u32 - 1, 0u32) != 0)
-        {
+        if libc::syscall(libc::SYS_close_range, socket as u32 + 1, u32::MAX, CLOSE_RANGE_UNSHARE) != 0 {
+            let err = errno();
+            if err == libc::ENOSYS || err == libc::EINVAL {
+                close_other_fds_fallback(socket)
+            } else {
+                err
+            }
+        } else if socket > 3 && libc::syscall(libc::SYS_close_range, 3u32, socket as u32 - 1, 0u32) != 0 {
             errno()
         } else {
             0
