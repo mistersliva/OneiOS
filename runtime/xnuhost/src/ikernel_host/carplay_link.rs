@@ -585,7 +585,7 @@ impl Default for CarPlayConfig {
             avc_socket: String::new(),
             encoder_helper: String::new(),
             encoder_sim: false,
-            wlan_iface: "wlan0".to_owned(),
+            wlan_iface: onebridges::hw::treble::discover_wifi_iface("").unwrap_or_else(|| "wlan0".to_owned()),
             geometry: DisplayGeometry::default(),
             avc_input_cap: AVC_DEFAULT_INPUT_CAP,
             avc_output_cap: AVC_DEFAULT_OUTPUT_CAP,

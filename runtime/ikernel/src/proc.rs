@@ -1368,11 +1368,15 @@ fn restart_hung_backboard() -> bool {
     }
 }
 
+fn wait_for_backboard_build(os_build: &CStr) -> bool {
+    os_build.to_bytes().starts_with(b"24")
+}
+
 fn wait_for_backboard(path: &CStr) {
     let Some(index) = display_client_index(path) else { return };
     if g_self.load(Ordering::Relaxed) == 0
         || !identity::phone()
-        || identity::get().os_build() != c"24B156"
+        || !wait_for_backboard_build(identity::get().os_build())
         || !gpu::present()
     {
         return;
@@ -5190,5 +5194,15 @@ pub(crate) mod tests {
         let after = read_current_sched().expect("SYS_sched_getattr must succeed after apply_ui_sched_tier");
         assert_eq!(after.policy, libc::SCHED_OTHER as u32);
         assert_eq!(after.util_min, 0);
+    }
+
+    #[test]
+    fn wait_for_backboard_matches_ios27_builds() {
+        assert!(wait_for_backboard_build(c"24B156"));
+        assert!(wait_for_backboard_build(c"24C69"));
+        assert!(wait_for_backboard_build(c"24A446"));
+        assert!(!wait_for_backboard_build(c"20F66"));
+        assert!(!wait_for_backboard_build(c"23A341"));
+        assert!(!wait_for_backboard_build(c""));
     }
 }

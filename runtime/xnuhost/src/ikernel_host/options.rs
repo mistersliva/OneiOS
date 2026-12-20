@@ -303,14 +303,20 @@ impl Settings {
             self.gpu_host = if exists(&p) { p } else { "off".to_owned() };
         }
         if self.gpu_driver == "auto" {
-            let has_shim = self
-                .gpu_host()
-                .and_then(|p| std::path::Path::new(p).parent())
-                .map(|p| format!("{}/libidroid_vulkan.so", p.display()))
-                .is_some_and(|p| exists(&p))
-                || exists(&format!("{rt}/bin/libidroid_vulkan.so"))
-                || exists(&format!("{rt}/lib/libidroid_vulkan.so"))
-                || exists(&format!("{rt}/lib/ikernel-gpu/libidroid_vulkan.so"));
+            // Only enable staged Mesa Turnip (`libvulkan_freedreno.so`) on Qualcomm Adreno KGSL hosts
+            // (`/dev/kgsl-3d0` present). Non-Adreno Treble devices (Mali, Xclipse, PowerVR, MediaTek)
+            // stay on `"off"` so `ikernel-gpuhost` uses the system vendor Vulkan ICD without `--driver`
+            // or `TU_DEBUG=nocb`.
+            let has_kgsl = exists("/dev/kgsl-3d0");
+            let has_shim = has_kgsl
+                && (self
+                    .gpu_host()
+                    .and_then(|p| std::path::Path::new(p).parent())
+                    .map(|p| format!("{}/libidroid_vulkan.so", p.display()))
+                    .is_some_and(|p| exists(&p))
+                    || exists(&format!("{rt}/bin/libidroid_vulkan.so"))
+                    || exists(&format!("{rt}/lib/libidroid_vulkan.so"))
+                    || exists(&format!("{rt}/lib/ikernel-gpu/libidroid_vulkan.so")));
             if has_shim {
                 let candidates = [format!("{rt}/lib"), format!("{rt}/lib/ikernel-gpu")];
                 self.gpu_driver = candidates
@@ -320,6 +326,40 @@ impl Settings {
             } else {
                 self.gpu_driver = "off".to_owned();
             }
+        }
+    }
+
+    /// Computes the panel density (PPI) reported to iOS via `--panel WxH@PPI`:
+    /// - explicit `ikernel-ppi=` always wins;
+    /// - Galaxy S24/S25/S26 Ultra or native `1440x3120` panels keep `DEFAULT_PPI` (505);
+    /// - other panels derive PPI from DRM connector physical dimensions `physical_mm` (diagonal, clamped
+    ///   to `120..=1000`), falling back to a resolution-based default when `physical_mm` is unavailable.
+    pub fn effective_ppi(&self, panel: Panel, physical_mm: Option<(u32, u32)>, s24_or_ultra: bool) -> u32 {
+        if self.was_set("ikernel-ppi") {
+            return self.ppi;
+        }
+        if s24_or_ultra || (panel.width, panel.height) == (1440, 3120) {
+            return DEFAULT_PPI;
+        }
+        if panel.width == 0 || panel.height == 0 {
+            return DEFAULT_PPI;
+        }
+        if let Some((mm_w, mm_h)) = physical_mm.filter(|&(w, h)| w > 0 && h > 0) {
+            let diag_px = f64::from(panel.width).hypot(f64::from(panel.height));
+            let diag_in = f64::from(mm_w).hypot(f64::from(mm_h)) / 25.4;
+            if diag_in > 0.0 {
+                return (diag_px / diag_in).round().clamp(120.0, 1000.0) as u32;
+            }
+        }
+        let short = panel.width.min(panel.height);
+        if short <= 750 {
+            326
+        } else if short <= 1120 {
+            400
+        } else if short <= 1320 {
+            460
+        } else {
+            DEFAULT_PPI
         }
     }
 
@@ -544,19 +584,33 @@ mod tests {
 
     #[test]
     fn gpu_driver_auto_detection_and_overrides() {
-        // Default <runtime>/lib/libvulkan_freedreno.so + <runtime>/bin/libidroid_vulkan.so.
+        // Default <runtime>/lib/libvulkan_freedreno.so + <runtime>/bin/libidroid_vulkan.so on KGSL Adreno host.
         let mut s = Settings::default();
         s.resolve("/rt", "/img", "/data", &|p| {
-            matches!(p, "/rt/bin/ikernel-gpuhost" | "/rt/bin/libidroid_vulkan.so" | "/rt/lib/libvulkan_freedreno.so")
+            matches!(
+                p,
+                "/dev/kgsl-3d0"
+                    | "/rt/bin/ikernel-gpuhost"
+                    | "/rt/bin/libidroid_vulkan.so"
+                    | "/rt/lib/libvulkan_freedreno.so"
+            )
         });
         assert_eq!(s.gpu_driver(), Some("/rt/lib"));
 
-        // Alternate <runtime>/lib/ikernel-gpu/libvulkan_freedreno.so + <runtime>/lib/libidroid_vulkan.so.
+        // Non-Adreno Treble host (no /dev/kgsl-3d0): stays "off" even when Turnip + shim are staged.
+        let mut non_adreno = Settings::default();
+        non_adreno.resolve("/rt", "/img", "/data", &|p| {
+            matches!(p, "/rt/bin/ikernel-gpuhost" | "/rt/bin/libidroid_vulkan.so" | "/rt/lib/libvulkan_freedreno.so")
+        });
+        assert_eq!(non_adreno.gpu_driver(), None);
+
+        // Alternate <runtime>/lib/ikernel-gpu/libvulkan_freedreno.so + <runtime>/lib/libidroid_vulkan.so on KGSL.
         let mut alt = Settings::default();
         alt.resolve("/rt/", "/img", "/data", &|p| {
             matches!(
                 p,
-                "/rt/bin/ikernel-gpuhost"
+                "/dev/kgsl-3d0"
+                    | "/rt/bin/ikernel-gpuhost"
                     | "/rt/lib/libidroid_vulkan.so"
                     | "/rt/lib/ikernel-gpu/libvulkan_freedreno.so"
             )
@@ -567,38 +621,64 @@ mod tests {
         nested.resolve("/rt", "/img", "/data", &|p| {
             matches!(
                 p,
-                "/rt/bin/ikernel-gpuhost"
+                "/dev/kgsl-3d0"
+                    | "/rt/bin/ikernel-gpuhost"
                     | "/rt/lib/ikernel-gpu/libidroid_vulkan.so"
                     | "/rt/lib/ikernel-gpu/libvulkan_freedreno.so"
             )
         });
         assert_eq!(nested.gpu_driver(), Some("/rt/lib/ikernel-gpu"));
 
-        // Missing shim disables auto driver even when Turnip is present.
+        // Missing shim disables auto driver even when Turnip and KGSL are present.
         let mut no_shim = Settings::default();
         no_shim.resolve("/rt", "/img", "/data", &|p| {
-            matches!(p, "/rt/bin/ikernel-gpuhost" | "/rt/lib/libvulkan_freedreno.so")
+            matches!(p, "/dev/kgsl-3d0" | "/rt/bin/ikernel-gpuhost" | "/rt/lib/libvulkan_freedreno.so")
         });
         assert_eq!(no_shim.gpu_driver(), None);
 
-        // Missing Turnip disables auto driver even when shim is present.
+        // Missing Turnip disables auto driver even when shim and KGSL are present.
         let mut no_turnip = Settings::default();
         no_turnip.resolve("/rt", "/img", "/data", &|p| {
-            matches!(p, "/rt/bin/ikernel-gpuhost" | "/rt/bin/libidroid_vulkan.so")
+            matches!(p, "/dev/kgsl-3d0" | "/rt/bin/ikernel-gpuhost" | "/rt/bin/libidroid_vulkan.so")
         });
         assert_eq!(no_turnip.gpu_driver(), None);
 
-        // Explicit off override suppresses auto-detection even when both libraries exist.
+        // Explicit off override suppresses auto-detection even when both libraries and KGSL exist.
         let mut off = Settings::default();
         off.set("ikernel-gpu-driver", "off").unwrap();
         off.resolve("/rt", "/img", "/data", &|_| true);
         assert_eq!(off.gpu_driver(), None);
 
-        // Explicit directory override is preserved verbatim.
+        // Explicit directory override is preserved verbatim even without KGSL.
         let mut custom = Settings::default();
         custom.set("ikernel-gpu-driver", "/vendor/turnip").unwrap();
         custom.resolve("/rt", "/img", "/data", &|_| false);
         assert_eq!(custom.gpu_driver(), Some("/vendor/turnip"));
+    }
+
+    #[test]
+    fn effective_ppi_preserves_ultra_and_scales_treble_panels() {
+        let s = Settings::default();
+        // S24/Ultra or 1440x3120 always keeps DEFAULT_PPI (505).
+        assert_eq!(s.effective_ppi(Panel { width: 1440, height: 3120, hz: 120 }, Some((70, 150)), true), DEFAULT_PPI);
+        assert_eq!(s.effective_ppi(Panel { width: 1440, height: 3120, hz: 120 }, Some((70, 150)), false), DEFAULT_PPI);
+        assert_eq!(s.effective_ppi(Panel { width: 1080, height: 2400, hz: 120 }, Some((68, 152)), true), DEFAULT_PPI);
+
+        // Explicit ikernel-ppi override always wins.
+        let mut explicit = Settings::default();
+        explicit.set("ikernel-ppi", "420").unwrap();
+        assert_eq!(explicit.effective_ppi(Panel { width: 1440, height: 3120, hz: 120 }, Some((72, 157)), true), 420);
+
+        // Physical mm computes diagonal PPI clamped to 120..=1000.
+        assert_eq!(s.effective_ppi(Panel { width: 1080, height: 2424, hz: 120 }, Some((66, 148)), false), 416);
+        assert_eq!(s.effective_ppi(Panel { width: 1080, height: 2400, hz: 120 }, Some((1, 1)), false), 1000);
+        assert_eq!(s.effective_ppi(Panel { width: 720, height: 1560, hz: 60 }, Some((500, 1000)), false), 120);
+
+        // Missing or zero physical mm falls back by resolution tier.
+        assert_eq!(s.effective_ppi(Panel { width: 720, height: 1560, hz: 60 }, None, false), 326);
+        assert_eq!(s.effective_ppi(Panel { width: 1080, height: 2400, hz: 120 }, None, false), 400);
+        assert_eq!(s.effective_ppi(Panel { width: 1220, height: 2712, hz: 120 }, Some((0, 0)), false), 460);
+        assert_eq!(s.effective_ppi(Panel { width: 1440, height: 3200, hz: 120 }, None, false), DEFAULT_PPI);
     }
 
     #[test]

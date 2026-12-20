@@ -675,6 +675,8 @@ struct Drm {
     ctm: Option<kms::ctm::CtmState>,
     w: u32,
     h: u32,
+    mm_width: u32,
+    mm_height: u32,
     stride: u32,
     /// Samsung LTPO panel VRR / LFD state (read-only on unknown panels, restored on close if touched).
     panel_vrr: Option<panel_vrr::PanelVrr>,
@@ -827,6 +829,15 @@ pub fn panel_vrr_active() -> Option<bool> {
         .get()
         .and_then(|d| d.drm.as_ref())
         .and_then(|drm| drm.lock().unwrap_or_else(|e| e.into_inner()).panel_vrr.as_ref()?.variable)
+}
+
+/// Physical panel dimensions in millimetres reported by the chosen DRM connector,
+/// returning `Some((mm_width, mm_height))` when both are non-zero.
+pub fn panel_physical_mm() -> Option<(u32, u32)> {
+    DISPLAY.get().and_then(|d| d.drm.as_ref()).and_then(|drm| {
+        let g = drm.lock().unwrap_or_else(|e| e.into_inner());
+        (g.mm_width > 0 && g.mm_height > 0).then_some((g.mm_width, g.mm_height))
+    })
 }
 
 impl Client {
@@ -4347,6 +4358,8 @@ fn drm_init(c: &Config) -> Result<Drm, ()> {
             atomic,
             w,
             h,
+            mm_width: conn.mm_width,
+            mm_height: conn.mm_height,
             stride: pitch,
             panel_vrr,
             closed: false,

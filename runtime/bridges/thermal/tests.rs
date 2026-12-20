@@ -962,3 +962,59 @@ fn detailed_load_requires_ultra_identity() {
     facts.device = "pa3q".into();
     assert!(is_s25_ultra(&facts));
 }
+
+#[test]
+fn treble_zones_fallback_works_with_fallback_disabled_while_samsung_only_stays_gated() {
+    let hw = crate::hw::settings_lock();
+
+    // 1. Vendor-neutral Treble zones open cleanly even when AIDL IThermal is missing and hw-backend-fallback=0.
+    let b = Base::new("treble-open-no-fallback");
+    b.zone(0, "BIG", 63_500);
+    b.zone(1, "G3D", 59_000);
+    b.zone(2, "virtual-skin", 40_500);
+    b.put("/sys/class/power_supply/mtk-gauge/type", "Battery\n");
+    b.put("/sys/class/power_supply/mtk-gauge/capacity", "80\n");
+    b.put("/sys/class/power_supply/mtk-gauge/temp", "330\n");
+    let t = Thermal::open(&Options {
+        root: Some(b.0.clone()),
+        backend: crate::hw::Backend::Treble,
+        binder: Some("/nonexistent/binder".into()),
+        poll_ms: 1000,
+        load_ms: 3_600_000,
+        ..Options::default()
+    })
+    .expect("TrebleZones must open even when hw-backend-fallback=0");
+    assert_eq!(t.backend(), crate::hw::Backend::Treble);
+    let st = t.get();
+    assert_eq!((st.raw.soc, st.raw.skin, st.raw.battery), (635, 405, 330));
+    t.close();
+
+    // 2. Samsung-only lrp/ap fixture (no thermal zones, no battery capacity) stays gated by hw-backend-fallback.
+    let samsung_only = Base::new("treble-open-samsung-only");
+    samsung_only.put("/sys/class/power_supply/battery/lrp", "395\n");
+    assert!(Thermal::open(&Options {
+        root: Some(samsung_only.0.clone()),
+        backend: crate::hw::Backend::Treble,
+        binder: Some("/nonexistent/binder".into()),
+        poll_ms: 1000,
+        load_ms: 3_600_000,
+        ..Options::default()
+    })
+    .is_none());
+
+    let mut s = crate::hw::HwSettings::default();
+    s.setting("hw-backend-fallback", "1").unwrap();
+    hw.configure(&s);
+    let t = Thermal::open(&Options {
+        root: Some(samsung_only.0.clone()),
+        backend: crate::hw::Backend::Treble,
+        binder: Some("/nonexistent/binder".into()),
+        poll_ms: 1000,
+        load_ms: 3_600_000,
+        ..Options::default()
+    })
+    .expect("Samsung-only thermal fallback opens when hw-backend-fallback=1");
+    assert_eq!(t.backend(), crate::hw::Backend::Samsung);
+    assert_eq!(t.get().raw.skin, 395);
+    t.close();
+}

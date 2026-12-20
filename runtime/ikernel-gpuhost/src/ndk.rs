@@ -108,8 +108,9 @@ pub type AhbAllocateFn =
 pub type AhbReleaseFn = unsafe extern "C" fn(buffer: *mut AHardwareBuffer);
 pub type AhbToAnwbFn = unsafe extern "C" fn(buffer: *mut AHardwareBuffer) -> *mut c_void;
 
-/// Resolved NDK display/buffer symbols from `libmediandk.so` and `libnativewindow.so`.
-pub struct Ndk {
+/// Optional `libmediandk.so` symbols (`AImageReader`, `AImage`), only required for `--display RELAY` or the
+/// `AImageReader` fallback when direct gralloc `ScanoutWindow` cannot be used.
+pub struct ImageReaderApi {
     pub image_reader_new_with_usage: NewWithUsageFn,
     pub image_reader_delete: ReaderDeleteFn,
     pub image_reader_get_window: ReaderGetWindowFn,
@@ -117,6 +118,13 @@ pub struct Ndk {
     pub image_reader_acquire_next_image_async: ReaderAcquireNextImageAsyncFn,
     pub image_delete_async: ImageDeleteAsyncFn,
     pub image_get_hardware_buffer: ImageGetHardwareBufferFn,
+}
+
+/// Resolved NDK display/buffer symbols from `libnativewindow.so` (required) and `libmediandk.so` (optional).
+pub struct Ndk {
+    /// `AImageReader_*` / `AImage_*` symbols from `libmediandk.so`, or the reason they could not be loaded.
+    /// Stripped Treble GSIs without `libmediandk.so` still succeed in [`get()`] so zero-copy `ScanoutWindow` works.
+    pub image_reader: Result<ImageReaderApi, String>,
     pub ahb_describe: AhbDescribeFn,
     pub ahb_get_id: AhbGetIdFn,
     pub ahb_send_handle_to_unix_socket: AhbSendHandleFn,
@@ -127,6 +135,13 @@ pub struct Ndk {
     pub ahb_release: Option<AhbReleaseFn>,
     /// Converts `AHardwareBuffer*` to its underlying `ANativeWindowBuffer*` (`libnativewindow.so`).
     pub ahb_to_anwb: Option<AhbToAnwbFn>,
+}
+
+impl Ndk {
+    /// Returns the resolved `AImageReader` symbol table, or an error string if `libmediandk.so` was unavailable.
+    pub fn image_reader(&self) -> Result<&ImageReaderApi, &str> {
+        self.image_reader.as_ref().map_err(|s| s.as_str())
+    }
 }
 
 static NDK: OnceLock<Result<Ndk, String>> = OnceLock::new();
@@ -155,63 +170,81 @@ unsafe fn dlsym_any(libs: &[*mut c_void], name: &CStr) -> *mut c_void {
     std::ptr::null_mut()
 }
 
+unsafe fn resolve_table(
+    media_err: Option<String>,
+    mut lookup_media: impl FnMut(&CStr) -> *mut c_void,
+    mut lookup_ahb: impl FnMut(&CStr) -> *mut c_void,
+) -> Result<Ndk, String> {
+    macro_rules! req_ahb {
+        ($name:expr, $t:ty) => {{
+            let p = lookup_ahb($name);
+            if p.is_null() {
+                return Err(format!("missing NDK symbol {}", $name.to_string_lossy()));
+            }
+            std::mem::transmute::<*mut c_void, $t>(p)
+        }};
+    }
+    macro_rules! opt_ahb {
+        ($name:expr, $t:ty) => {{
+            let p = lookup_ahb($name);
+            if p.is_null() {
+                None
+            } else {
+                Some(std::mem::transmute::<*mut c_void, $t>(p))
+            }
+        }};
+    }
+
+    let image_reader = match media_err {
+        Some(err) => Err(err),
+        None => (|| -> Result<ImageReaderApi, String> {
+            macro_rules! req_media {
+                ($name:expr, $t:ty) => {{
+                    let p = lookup_media($name);
+                    if p.is_null() {
+                        return Err(format!("missing NDK symbol {}", $name.to_string_lossy()));
+                    }
+                    std::mem::transmute::<*mut c_void, $t>(p)
+                }};
+            }
+            Ok(ImageReaderApi {
+                image_reader_new_with_usage: req_media!(c"AImageReader_newWithUsage", NewWithUsageFn),
+                image_reader_delete: req_media!(c"AImageReader_delete", ReaderDeleteFn),
+                image_reader_get_window: req_media!(c"AImageReader_getWindow", ReaderGetWindowFn),
+                image_reader_set_image_listener: req_media!(c"AImageReader_setImageListener", ReaderSetImageListenerFn),
+                image_reader_acquire_next_image_async: req_media!(
+                    c"AImageReader_acquireNextImageAsync",
+                    ReaderAcquireNextImageAsyncFn
+                ),
+                image_delete_async: req_media!(c"AImage_deleteAsync", ImageDeleteAsyncFn),
+                image_get_hardware_buffer: req_media!(c"AImage_getHardwareBuffer", ImageGetHardwareBufferFn),
+            })
+        })(),
+    };
+
+    Ok(Ndk {
+        image_reader,
+        ahb_describe: req_ahb!(c"AHardwareBuffer_describe", AhbDescribeFn),
+        ahb_get_id: req_ahb!(c"AHardwareBuffer_getId", AhbGetIdFn),
+        ahb_send_handle_to_unix_socket: req_ahb!(c"AHardwareBuffer_sendHandleToUnixSocket", AhbSendHandleFn),
+        ahb_get_native_handle: opt_ahb!(c"AHardwareBuffer_getNativeHandle", AhbGetNativeHandleFn),
+        ahb_allocate: opt_ahb!(c"AHardwareBuffer_allocate", AhbAllocateFn),
+        ahb_release: opt_ahb!(c"AHardwareBuffer_release", AhbReleaseFn),
+        ahb_to_anwb: opt_ahb!(c"_ZN7android38AHardwareBuffer_to_ANativeWindowBufferEP15AHardwareBuffer", AhbToAnwbFn),
+    })
+}
+
 fn load_table() -> Result<Ndk, String> {
     unsafe {
-        let media = libc::dlopen(c"libmediandk.so".as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
-        if media.is_null() {
-            return Err(format!("cannot open libmediandk.so: {}", dlerror_string()));
-        }
         let nativewindow = libc::dlopen(c"libnativewindow.so".as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
         let android = libc::dlopen(c"libandroid.so".as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
         if nativewindow.is_null() && android.is_null() {
             return Err(format!("cannot open libnativewindow.so or libandroid.so: {}", dlerror_string()));
         }
         let ahb_libs = [nativewindow, android];
-
-        macro_rules! req {
-            ($libs:expr, $name:expr, $t:ty) => {{
-                let p = dlsym_any($libs, $name);
-                if p.is_null() {
-                    return Err(format!("missing NDK symbol {}", $name.to_string_lossy()));
-                }
-                std::mem::transmute::<*mut c_void, $t>(p)
-            }};
-        }
-        macro_rules! opt {
-            ($libs:expr, $name:expr, $t:ty) => {{
-                let p = dlsym_any($libs, $name);
-                if p.is_null() {
-                    None
-                } else {
-                    Some(std::mem::transmute::<*mut c_void, $t>(p))
-                }
-            }};
-        }
-
-        Ok(Ndk {
-            image_reader_new_with_usage: req!(&[media], c"AImageReader_newWithUsage", NewWithUsageFn),
-            image_reader_delete: req!(&[media], c"AImageReader_delete", ReaderDeleteFn),
-            image_reader_get_window: req!(&[media], c"AImageReader_getWindow", ReaderGetWindowFn),
-            image_reader_set_image_listener: req!(&[media], c"AImageReader_setImageListener", ReaderSetImageListenerFn),
-            image_reader_acquire_next_image_async: req!(
-                &[media],
-                c"AImageReader_acquireNextImageAsync",
-                ReaderAcquireNextImageAsyncFn
-            ),
-            image_delete_async: req!(&[media], c"AImage_deleteAsync", ImageDeleteAsyncFn),
-            image_get_hardware_buffer: req!(&[media], c"AImage_getHardwareBuffer", ImageGetHardwareBufferFn),
-            ahb_describe: req!(&ahb_libs, c"AHardwareBuffer_describe", AhbDescribeFn),
-            ahb_get_id: req!(&ahb_libs, c"AHardwareBuffer_getId", AhbGetIdFn),
-            ahb_send_handle_to_unix_socket: req!(&ahb_libs, c"AHardwareBuffer_sendHandleToUnixSocket", AhbSendHandleFn),
-            ahb_get_native_handle: opt!(&ahb_libs, c"AHardwareBuffer_getNativeHandle", AhbGetNativeHandleFn),
-            ahb_allocate: opt!(&ahb_libs, c"AHardwareBuffer_allocate", AhbAllocateFn),
-            ahb_release: opt!(&ahb_libs, c"AHardwareBuffer_release", AhbReleaseFn),
-            ahb_to_anwb: opt!(
-                &ahb_libs,
-                c"_ZN7android38AHardwareBuffer_to_ANativeWindowBufferEP15AHardwareBuffer",
-                AhbToAnwbFn
-            ),
-        })
+        let media = libc::dlopen(c"libmediandk.so".as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
+        let media_err = media.is_null().then(|| format!("cannot open libmediandk.so: {}", dlerror_string()));
+        resolve_table(media_err, |name| dlsym_any(&[media], name), |name| dlsym_any(&ahb_libs, name))
     }
 }
 
@@ -329,5 +362,43 @@ mod tests {
             assert_eq!(native_handle_qcom_ubwc(&other.hdr), None);
             assert_eq!(native_handle_qcom_ubwc(&short.hdr), None);
         }
+    }
+
+    #[test]
+    fn libmediandk_is_optional_when_libnativewindow_loads() {
+        extern "C" fn stub() {}
+        let ptr = stub as *const () as *mut c_void;
+
+        // Stripped Treble GSI without libmediandk.so: table still loads for ScanoutWindow,
+        // and only image_reader() reports the missing library error.
+        let ndk = unsafe {
+            resolve_table(Some("cannot open libmediandk.so: missing".to_owned()), |_| std::ptr::null_mut(), |_| ptr)
+        }
+        .expect("Ndk should load without libmediandk.so when AHardwareBuffer symbols exist");
+        assert!(ndk.ahb_allocate.is_some() && ndk.ahb_release.is_some() && ndk.ahb_get_native_handle.is_some());
+        let err = ndk.image_reader().err().expect("image_reader() must report missing libmediandk.so");
+        assert!(err.contains("libmediandk.so"), "{err}");
+
+        // Partial libmediandk.so missing one AImageReader symbol also leaves ScanoutWindow working.
+        let partial = unsafe {
+            resolve_table(None, |name| if name == c"AImage_deleteAsync" { std::ptr::null_mut() } else { ptr }, |_| ptr)
+        }
+        .expect("Ndk should still load when only an AImageReader symbol is missing");
+        let err = partial.image_reader().err().expect("missing symbol must fail image_reader()");
+        assert!(err.contains("AImage_deleteAsync"), "{err}");
+
+        // Full symbols populate image_reader().
+        let full = unsafe { resolve_table(None, |_| ptr, |_| ptr) }.expect("full Ndk should load");
+        assert!(full.image_reader().is_ok());
+
+        // Missing required AHardwareBuffer symbol still fails table load.
+        let bad = unsafe {
+            resolve_table(
+                None,
+                |_| ptr,
+                |name| if name == c"AHardwareBuffer_describe" { std::ptr::null_mut() } else { ptr },
+            )
+        };
+        assert!(bad.is_err());
     }
 }

@@ -736,27 +736,35 @@ impl MemoryWatch {
     }
 }
 
+fn is_treble_oom_host(config: &Config) -> bool {
+    config.hw.all == onebridges::hw::Backend::Treble
+        || config.hw.backend(onebridges::hw::Bridge::Display, onebridges::hw::Backend::Unset)
+            == onebridges::hw::Backend::Treble
+}
+
+fn should_raise_oom_adj(adj: Option<i64>) -> bool {
+    matches!(adj, Some(a) if a < 0)
+}
+
 /// On a Project Treble standalone host (hw-backend=treble, e.g. the Mi A3), xnuhost is started by Android's `init`
 /// (`oneios_treble` service) and inherits init's `oom_score_adj` of -1000: when the host runs out of memory the kernel
 /// then finds "no killable processes" and panics the phone (`kernel_panic,oom`, Mi A3 2026-12-01 04:36, 243 s after the
 /// start, while the home screen's GPU buffers grew). Raise it to 0 so the OOM killer ends xnuhost instead and the phone
 /// stays up. Raising only (CLAUDE.md: xnuhost never lowers its own score); other hosts are untouched.
-pub fn treble_oom_adj(config: &Config) {
-    let treble = config.hw.backend(onebridges::hw::Bridge::Display, onebridges::hw::Backend::Unset)
-        == onebridges::hw::Backend::Treble;
-    if !treble {
+pub(crate) fn treble_oom_adj(config: &Config) {
+    if !is_treble_oom_host(config) {
         return;
     }
     let (_, adj) = ramfix::oom_score();
-    match adj {
-        Some(a) if a < 0 => match std::fs::write("/proc/self/oom_score_adj", "0") {
+    if should_raise_oom_adj(adj) {
+        let a = adj.unwrap();
+        match std::fs::write("/proc/self/oom_score_adj", "0") {
             Ok(()) => logi!(
                 "memory: oom_score_adj {} inherited from init raised to 0 (hw-backend=treble): out of memory ends xnuhost, not the phone",
                 a
             ),
             Err(e) => loge!("memory: oom_score_adj {} inherited from init, raising it to 0 failed: {}", a, e),
-        },
-        _ => {}
+        }
     }
 }
 
@@ -876,5 +884,24 @@ mod trim_budget_tests {
         assert!(!trim_budget_allowed(b, a, 5, reserve, reserve, config::PRESSURE_SWAP_IN));
         assert!(!trim_budget_allowed(b, TrimPsi { some_us: 80_000, full_us: 50_000 }, 5, reserve, reserve, 0));
         assert!(!trim_budget_allowed(b, TrimPsi { some_us: 501_000, full_us: 0 }, 5, reserve, reserve, 0));
+    }
+
+    #[test]
+    fn treble_oom_adj_only_raises_negative_values_on_treble_hosts() {
+        let mut cfg = Config::new();
+        assert!(!is_treble_oom_host(&cfg));
+
+        cfg.hw.all = onebridges::hw::Backend::Treble;
+        assert!(is_treble_oom_host(&cfg));
+
+        let mut disp_only = Config::new();
+        disp_only.hw.one[onebridges::hw::Bridge::Display as usize] = onebridges::hw::Backend::Treble;
+        assert!(is_treble_oom_host(&disp_only));
+
+        assert!(should_raise_oom_adj(Some(-1000)));
+        assert!(should_raise_oom_adj(Some(-1)));
+        assert!(!should_raise_oom_adj(Some(0)));
+        assert!(!should_raise_oom_adj(Some(100)));
+        assert!(!should_raise_oom_adj(None));
     }
 }

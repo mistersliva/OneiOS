@@ -384,9 +384,10 @@ impl Thermal {
     pub fn open(o: &Options) -> Option<Thermal> {
         let root = o.root.clone().unwrap_or_default();
         let mut found = None;
+        let mut hal_why = String::new();
         let want_treble = hw::select(Bridge::Thermal, o.backend) == Backend::Treble;
         if want_treble {
-            let why = match hal::Hal::open(o.binder.as_deref(), hal::THERMAL_INSTANCE, hal::THERMAL) {
+            hal_why = match hal::Hal::open(o.binder.as_deref(), hal::THERMAL_INSTANCE, hal::THERMAL) {
                 Err(why) => why,
                 Ok(h) => match hal_read(&h) {
                     Ok((_, n)) if n > 0 => {
@@ -397,9 +398,6 @@ impl Thermal {
                     Err(rc) => format!("{}: getTemperatures: {}", hal::THERMAL_INSTANCE, hal::error_text(rc)),
                 },
             };
-            if found.is_none() && !hw::missing(Bridge::Thermal, &why) {
-                return None;
-            }
         }
         let (sensors, treble_supplement, source, hal_temps) = match found {
             Some((h, n)) => {
@@ -408,6 +406,13 @@ impl Thermal {
                     tz.as_ref().map_or((UNKNOWN, UNKNOWN, 0), |t| (t.trip_first, t.trip_hot, t.trip_zones));
                 let sensors = Sensors { root, zones: Vec::new(), trip_first, trip_hot, trip_zones };
                 (sensors, tz, Source::Hal(h), n)
+            }
+            None if !want_treble => {
+                let Some(sensors) = Sensors::find(&root) else {
+                    br_info!("thermal: off: no thermal zone, board thermistor or battery temperature can be read");
+                    return None;
+                };
+                (sensors, None, Source::Files, 0)
             }
             None => {
                 let samsung = Sensors::find(&root);
@@ -418,13 +423,23 @@ impl Thermal {
                     let r = s.read();
                     r.lrp != UNKNOWN || r.ap != UNKNOWN
                 });
-                if !want_treble || samsung_specific {
+                // On Samsung hosts with explicit hw-backend-fallback=1, prefer Samsung's Sensors path (preserving
+                // existing S24/S25 fallback behavior). Otherwise allow vendor-neutral TrebleZones (classified
+                // `/sys/class/thermal` zones or discovered battery supply) even when hw-backend-fallback=0, and
+                // reserve hw::missing() strictly for gating fallback to Samsung-only paths (`lrp`/`ap`).
+                let treble_zones =
+                    TrebleZones::find(&root).filter(|tz| !tz.zones.is_empty() || tz.battery_supply.is_some());
+                if samsung_specific && hw::fallback_allowed() {
+                    if !hw::missing(Bridge::Thermal, &hal_why) {
+                        return None;
+                    }
                     let Some(sensors) = samsung else {
                         br_info!("thermal: off: no thermal zone, board thermistor or battery temperature can be read");
                         return None;
                     };
                     (sensors, None, Source::Files, 0)
-                } else if let Some(tz) = TrebleZones::find(&root) {
+                } else if let Some(tz) = treble_zones {
+                    br_info!("hw: thermal: treble: {hal_why}; using vendor-neutral Treble sysfs thermal zones");
                     let sensors = Sensors {
                         root,
                         zones: Vec::new(),
@@ -433,11 +448,15 @@ impl Thermal {
                         trip_zones: tz.trip_zones,
                     };
                     (sensors, None, Source::TrebleFiles(tz), 0)
-                } else if let Some(sensors) = samsung {
-                    (sensors, None, Source::Files, 0)
                 } else {
-                    br_info!("thermal: off: no thermal zone, board thermistor or battery temperature can be read");
-                    return None;
+                    if !hw::missing(Bridge::Thermal, &hal_why) {
+                        return None;
+                    }
+                    let Some(sensors) = samsung else {
+                        br_info!("thermal: off: no thermal zone, board thermistor or battery temperature can be read");
+                        return None;
+                    };
+                    (sensors, None, Source::Files, 0)
                 }
             }
         };

@@ -544,3 +544,75 @@ fn treble_power_supply_discovery() {
     let (_, _, raw) = read_raw_treble(&dir).unwrap();
     assert!(!raw.plugged);
 }
+
+#[test]
+fn treble_sysfs_fallback_works_even_with_fallback_disabled_while_samsung_stays_gated() {
+    let hw = crate::hw::settings_lock();
+
+    // 1. Non-Samsung Treble power_supply (mtk-gauge) works when AIDL IHealth is unavailable and hw-backend-fallback=0.
+    let mtk = Root::new("treble-open-mtk");
+    for (supply, name, text) in [
+        ("mtk-gauge", "type", "Battery\n"),
+        ("mtk-gauge", "capacity", "77\n"),
+        ("mtk-gauge", "status", "Charging\n"),
+        ("Mains", "type", "Mains\n"),
+        ("Mains", "online", "1\n"),
+    ] {
+        write_node(&mtk.0, supply, name, text);
+    }
+    let b = Battery::open(&Options {
+        dir: Some(mtk.s()),
+        backend: crate::hw::Backend::Treble,
+        binder: Some("/nonexistent/binder".into()),
+        ..Options::default()
+    })
+    .expect("Treble mtk-gauge sysfs must open even with hw-backend-fallback=0");
+    assert_eq!(b.backend(), crate::hw::Backend::Treble);
+    let sample = b.query().unwrap();
+    assert!(sample.percent == 77 && sample.plugged && sample.charging);
+    b.close();
+
+    // 2. Standard Linux Treble power_supply ("battery" with type=Battery) also opens with hw-backend-fallback=0.
+    let generic = Root::new("treble-open-generic");
+    for (supply, name, text) in
+        [("battery", "type", "Battery\n"), ("battery", "capacity", "64\n"), ("battery", "status", "Discharging\n")]
+    {
+        write_node(&generic.0, supply, name, text);
+    }
+    let b = Battery::open(&Options {
+        dir: Some(generic.s()),
+        backend: crate::hw::Backend::Treble,
+        binder: Some("/nonexistent/binder".into()),
+        ..Options::default()
+    })
+    .expect("Treble typed battery sysfs must open even with hw-backend-fallback=0");
+    assert_eq!(b.backend(), crate::hw::Backend::Treble);
+    assert_eq!(b.query().unwrap().percent, 64);
+    b.close();
+
+    // 3. Bare Samsung-only battery fixture (no `type`) stays gated by hw-backend-fallback.
+    let samsung_only = Root::new("treble-open-samsung-gated");
+    write_node(&samsung_only.0, "battery", "capacity", "55\n");
+    write_node(&samsung_only.0, "battery", "status", "Discharging\n");
+    assert!(Battery::open(&Options {
+        dir: Some(samsung_only.s()),
+        backend: crate::hw::Backend::Treble,
+        binder: Some("/nonexistent/binder".into()),
+        ..Options::default()
+    })
+    .is_none());
+
+    let mut s = crate::hw::HwSettings::default();
+    s.setting("hw-backend-fallback", "1").unwrap();
+    hw.configure(&s);
+    let b = Battery::open(&Options {
+        dir: Some(samsung_only.s()),
+        backend: crate::hw::Backend::Treble,
+        binder: Some("/nonexistent/binder".into()),
+        ..Options::default()
+    })
+    .expect("Samsung fallback opens when hw-backend-fallback=1");
+    assert_eq!(b.backend(), crate::hw::Backend::Samsung);
+    assert_eq!(b.query().unwrap().percent, 55);
+    b.close();
+}

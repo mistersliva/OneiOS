@@ -1700,20 +1700,24 @@ fn host_device() {
     let c = rig.finish(Some(&props), None, None).unwrap();
     assert!(c.host.is_none());
     assert!(c.host_line.contains("host: unknown phone (read: ro.product.model=Pixel 11 Pro ro.product.device=(none) "));
-    assert!(c.host_line.contains("ro.soc.model=Tensor G5 ro.soc.manufacturer=QTI): today's defaults, hw-backend-haptics=treble, hw-backend-fallback=1 (host-device=NAME forces one of galaxy-s24-ultra, "));
-    assert_eq!(c.hw.choose(Bridge::Haptics, Backend::Unset).0, Backend::Treble);
+    assert!(c.host_line.contains("ro.soc.model=Tensor G5 ro.soc.manufacturer=QTI): today's defaults, hw-backend=treble, hw-backend-fallback=1 (host-device=NAME forces one of galaxy-s24-ultra, "));
+    for bridge in Bridge::ALL {
+        assert_eq!(c.hw.choose(bridge, Backend::Unset).0, Backend::Treble);
+    }
     assert!(c.hw.fallback_allowed());
-    assert_eq!(c.hw.choose(Bridge::Backlight, Backend::Unset).0, Backend::Samsung);
     let mut c = host_clear(c);
     c.hw = HwSettings::default();
     assert_eq!(c, off);
-    // Explicit hw-backend=samsung or hw-backend-haptics=samsung overrides the unknown-phone Treble haptics default.
+    // Explicit hw-backend=samsung overrides all bridges back to Samsung without fallback; per-bridge override keeps Treble elsewhere.
     let c_sam = rig.finish(Some(&props), None, Some("hw-backend=samsung")).unwrap();
-    assert_eq!(c_sam.hw.choose(Bridge::Haptics, Backend::Unset).0, Backend::Samsung);
+    for bridge in Bridge::ALL {
+        assert_eq!(c_sam.hw.choose(bridge, Backend::Unset).0, Backend::Samsung);
+    }
     assert!(!c_sam.hw.fallback_allowed());
     let c_hsam = rig.finish(Some(&props), None, Some("hw-backend-haptics=samsung")).unwrap();
     assert_eq!(c_hsam.hw.choose(Bridge::Haptics, Backend::Unset).0, Backend::Samsung);
-    assert!(!c_hsam.hw.fallback_allowed());
+    assert_eq!(c_hsam.hw.choose(Bridge::Backlight, Backend::Unset).0, Backend::Treble);
+    assert!(c_hsam.hw.fallback_allowed());
     // No property area at all (this PC: no bionic, no file) is an unknown phone too. Not on a bionic build: that reads
     // the property area (qemu-user's has none of a phone's).
     if cfg!(not(target_os = "android")) {
@@ -4114,5 +4118,135 @@ fn s26_cellular_is_explicit_and_master_off_wins() {
         assert_eq!(native_cellular_request(false, true, native), native);
         assert_eq!(native_cellular_request(true, false, native), Some(false));
         assert_eq!(native_cellular_request(true, true, native), Some(native != Some(false)));
+    }
+}
+
+#[test]
+fn standalone_ikernel_allows_omitting_image_when_root_is_set() {
+    let dir = testdir("standalone-ikernel");
+    let root = dir.join("ikernel-root");
+    let data = dir.join("data");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&data).unwrap();
+
+    // Omitting --image works when engine=ikernel and ikernel-root is given.
+    let c = run(&[
+        "--mode",
+        "ikernel",
+        "--runtime",
+        "/rt",
+        "--data",
+        &data.display().to_string(),
+        "--set",
+        &format!("ikernel-root={}", root.display()),
+        "--set",
+        "host-device=none",
+    ])
+    .expect("standalone ikernel with ikernel-root must finish without --image");
+    assert_eq!(c.engine, Engine::Ikernel);
+    assert_eq!(c.display, DisplayBackend::Drm);
+    assert!(c.image.is_empty());
+    assert_eq!(c.ikernel.root, root.display().to_string());
+    assert_eq!(c.ikernel.bin, "/rt/bin/ikernel");
+    assert_eq!(c.ikernel.scratch, format!("{}/ikernel-scratch", data.display()));
+
+    // Without ikernel-root, omitting --image is still rejected.
+    let missing = run(&["--mode", "ikernel", "--runtime", "/rt", "--set", "host-device=none"]);
+    assert!(missing.is_err());
+
+    // Hosted XNU mode still requires --image even if ikernel-root was passed.
+    let hosted = run(&["--runtime", "/rt", "--set", &format!("ikernel-root={}", root.display())]);
+    assert!(hosted.is_err());
+}
+
+#[test]
+fn unlisted_treble_phones_default_to_treble_while_samsung_and_s24_ultra_stay_unchanged() {
+    let dir = testdir("unlisted-treble-defaults");
+    let image = image_set(&dir, "image");
+    let empty_root = dir.join("empty");
+    fs::create_dir_all(&empty_root).unwrap();
+
+    let s24 = dir.join("s24.props");
+    let unlisted_sam = dir.join("unlisted_sam.props");
+    let pixel = dir.join("pixel.props");
+    let oneplus = dir.join("oneplus.props");
+    let mtk = dir.join("mtk.props");
+    write(
+        &s24,
+        "[ro.product.model]: [SM-S928B]\n[ro.product.device]: [e3q]\n[ro.soc.model]: [SM8650]\n[ro.soc.manufacturer]: [QTI]\n",
+    );
+    write(
+        &unlisted_sam,
+        "[ro.product.model]: [SM-S999B]\n[ro.product.device]: [futureq]\n[ro.soc.model]: [SM9999]\n[ro.soc.manufacturer]: [QTI]\n",
+    );
+    write(
+        &pixel,
+        "[ro.product.model]: [Pixel 9 Pro]\n[ro.product.device]: [caiman]\n[ro.soc.model]: [Tensor G4]\n[ro.soc.manufacturer]: [Google]\n",
+    );
+    write(
+        &oneplus,
+        "[ro.product.model]: [CPH2663]\n[ro.product.device]: [OP5CF9L1]\n[ro.soc.model]: [SM7675]\n[ro.soc.manufacturer]: [QTI]\n",
+    );
+    write(
+        &mtk,
+        "[ro.product.model]: [RMX3151]\n[ro.product.device]: [spaced]\n[ro.soc.model]: [MT6781]\n[ro.soc.manufacturer]: [MediaTek]\n",
+    );
+
+    // Unlisted non-Samsung Treble phones (Pixel, OnePlus, MediaTek) default all bridges to Treble + fallback=1.
+    for props in [&pixel, &oneplus, &mtk] {
+        let c = run(&[
+            "--image",
+            &image,
+            "--ram",
+            "4G",
+            "--set",
+            &format!("host-props={}", props.display()),
+            "--set",
+            &format!("host-root={}", empty_root.display()),
+        ])
+        .unwrap();
+        assert!(c.host.is_none());
+        assert_eq!(c.hw.all, Backend::Treble);
+        assert!(c.hw.fallback_allowed());
+        for b in Bridge::ALL {
+            assert_eq!(c.hw.backend(b, Backend::Unset), Backend::Treble);
+        }
+    }
+
+    // Unlisted Samsung (SM-*) does NOT switch all bridges to Treble.
+    let c_sam = run(&[
+        "--image",
+        &image,
+        "--ram",
+        "4G",
+        "--set",
+        &format!("host-props={}", unlisted_sam.display()),
+        "--set",
+        &format!("host-root={}", empty_root.display()),
+    ])
+    .unwrap();
+    assert!(c_sam.host.is_none());
+    assert_eq!(c_sam.hw.all, Backend::Unset);
+    assert_eq!(c_sam.hw.backend(Bridge::Display, Backend::Unset), Backend::Samsung);
+    assert_eq!(c_sam.hw.backend(Bridge::Thermal, Backend::Unset), Backend::Samsung);
+    assert_eq!(c_sam.hw.backend(Bridge::Battery, Backend::Unset), Backend::Samsung);
+
+    // S24 Ultra remains 100% invariant (Samsung everywhere, no fallback).
+    let c_s24 = run(&[
+        "--image",
+        &image,
+        "--ram",
+        "4G",
+        "--set",
+        &format!("host-props={}", s24.display()),
+        "--set",
+        &format!("host-root={}", empty_root.display()),
+    ])
+    .unwrap();
+    assert_eq!(c_s24.host.map(|h| h.0.name), Some("galaxy-s24-ultra"));
+    assert_eq!(c_s24.hw, HwSettings::default());
+    assert!(!c_s24.hw.fallback_allowed());
+    for b in Bridge::ALL {
+        assert_eq!(c_s24.hw.backend(b, Backend::Unset), Backend::Samsung);
     }
 }

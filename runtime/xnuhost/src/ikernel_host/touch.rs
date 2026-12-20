@@ -356,10 +356,29 @@ pub fn wake_gesture_policy_from_env() -> bool {
     }
 }
 
-/// Only Samsung's native `"sec_touchscreen"` advertising `KEY_WAKEUP` may act as a hardware double-tap wake source
-/// (mirrors hosted `input::native_wake_source`; never reinterprets peripherals or side-key devices).
+fn is_side_key_device(keys: &[u8]) -> bool {
+    [KEY_VOLUMEDOWN, KEY_VOLUMEUP, KEY_POWER].iter().any(|&k| evdev::bit(keys, k as usize))
+}
+
+fn is_stylus_device(keys: &[u8]) -> bool {
+    evdev::bit(keys, BTN_TOOL_PEN as usize) || evdev::bit(keys, BTN_STYLUS as usize)
+}
+
+/// Hardware double-tap wake (`KEY_WAKEUP`) source:
+/// - Samsung's native `"sec_touchscreen"`;
+/// - any non-Samsung direct touchscreen (when `touch == true`) advertising `KEY_WAKEUP`.
+/// Never accepts stylus devices (`BTN_TOOL_PEN` / `BTN_STYLUS`), side-key devices (`KEY_POWER` /
+/// `KEY_VOLUMEUP` / `KEY_VOLUMEDOWN`), or virtual wearable/power-key devices.
 pub fn native_wake_source(policy: bool, touch: bool, name: &str, keys: &[u8]) -> bool {
-    policy && touch && name == "sec_touchscreen" && evdev::bit(keys, KEY_WAKEUP as usize)
+    if !policy || !touch || !evdev::bit(keys, KEY_WAKEUP as usize) || is_stylus_device(keys) || is_side_key_device(keys)
+    {
+        return false;
+    }
+    if name == "sec_touchscreen" {
+        return true;
+    }
+    let lower = name.to_ascii_lowercase();
+    !lower.is_empty() && !lower.contains("pwrkey") && !lower.contains("wearable")
 }
 
 /// Hardware double-tap to wake (`KEY_WAKEUP`) filter for a native touchscreen.
@@ -489,13 +508,15 @@ fn accept_touch_device(name: &str, direct: bool, have_touch: bool, native_presen
 }
 
 fn native_touch_present() -> bool {
-    (0..32).filter_map(evdev::open).any(|(_, fd)| {
+    (0..64).filter_map(evdev::open).any(|(_, fd)| {
         let raw = fd.as_raw_fd();
         if evdev::name(raw, 63).unwrap_or_default() != "sec_touchscreen" {
             return false;
         }
-        let (mut abs, mut props) = ([0u8; 8], [0u8; 8]);
-        evdev::bits(raw, EV_ABS, &mut abs)
+        let (mut abs, mut key, mut props) = ([0u8; 8], [0u8; 96], [0u8; 8]);
+        evdev::bits(raw, EV_KEY, &mut key);
+        !is_stylus_device(&key)
+            && evdev::bits(raw, EV_ABS, &mut abs)
             && evdev::props(raw, &mut props)
             && evdev::bit(&abs, ABS_MT_POSITION_X as usize)
             && evdev::bit(&abs, ABS_MT_POSITION_Y as usize)
@@ -507,7 +528,7 @@ fn open_devices(policy: WakePolicy, rim: Option<Rim>) -> Vec<Device> {
     let mut out: Vec<Device> = Vec::new();
     let mut have_touch = false;
     let native_touch = native_touch_present();
-    for i in 0..32 {
+    for i in 0..64 {
         let Some((path, fd)) = evdev::open(i) else { continue };
         let raw = fd.as_raw_fd();
         let (mut abs, mut key, mut props) = ([0u8; 8], [0u8; 96], [0u8; 8]);
@@ -516,8 +537,9 @@ fn open_devices(policy: WakePolicy, rim: Option<Rim>) -> Vec<Device> {
         let direct = evdev::props(raw, &mut props) && evdev::bit(&props, INPUT_PROP_DIRECT as usize);
         let name = evdev::name(raw, 63).unwrap_or_default();
         let mt = evdev::bit(&abs, ABS_MT_POSITION_X as usize) && evdev::bit(&abs, ABS_MT_POSITION_Y as usize);
-        let touch = mt && accept_touch_device(&name, direct, have_touch, native_touch);
-        let keys = [KEY_VOLUMEDOWN, KEY_VOLUMEUP, KEY_POWER].iter().any(|&k| evdev::bit(&key, k as usize));
+        let stylus = is_stylus_device(&key);
+        let touch = mt && !stylus && accept_touch_device(&name, direct, have_touch, native_touch);
+        let keys = is_side_key_device(&key);
         if !touch && !keys {
             continue;
         }
@@ -1121,11 +1143,29 @@ mod tests {
         let mut keys = [0u8; 96];
         keys[usize::from(KEY_WAKEUP) / 8] = 1 << (KEY_WAKEUP % 8);
         assert!(native_wake_source(true, true, "sec_touchscreen", &keys));
+        assert!(native_wake_source(true, true, "goodix_ts", &keys));
+        assert!(native_wake_source(true, true, "fts_ts", &keys));
         assert!(!native_wake_source(false, true, "sec_touchscreen", &keys));
         assert!(!native_wake_source(true, false, "sec_touchscreen", &keys));
         assert!(!native_wake_source(true, true, "pmic_pwrkey", &keys));
         assert!(!native_wake_source(true, true, "wearable_touch", &keys));
         assert!(!native_wake_source(true, true, "sec_touchscreen", &[0u8; 96]));
+
+        // Stylus devices and side-key devices are never accepted as wake or touch sources.
+        let mut pen_keys = keys;
+        pen_keys[usize::from(BTN_TOOL_PEN) / 8] |= 1 << (BTN_TOOL_PEN % 8);
+        assert!(is_stylus_device(&pen_keys));
+        assert!(!native_wake_source(true, true, "goodix_pen", &pen_keys));
+
+        let mut stylus_keys = keys;
+        stylus_keys[usize::from(BTN_STYLUS) / 8] |= 1 << (BTN_STYLUS % 8);
+        assert!(is_stylus_device(&stylus_keys));
+        assert!(!native_wake_source(true, true, "goodix_pen", &stylus_keys));
+
+        let mut side_keys = keys;
+        side_keys[usize::from(KEY_POWER) / 8] |= 1 << (KEY_POWER % 8);
+        assert!(is_side_key_device(&side_keys));
+        assert!(!native_wake_source(true, true, "goodix_ts", &side_keys));
     }
 
     #[test]

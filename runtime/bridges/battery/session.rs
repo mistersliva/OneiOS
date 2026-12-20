@@ -49,8 +49,8 @@ impl Options {
 
 /// Where the samples come from.
 enum Source {
-    /// samsung or generic sysfs fallback: the power_supply nodes.
-    Nodes { dir: String, battery: String, supplies: Vec<String> },
+    /// samsung or vendor-neutral Treble power_supply nodes.
+    Nodes { dir: String, battery: String, supplies: Vec<String>, treble: bool },
     /// treble: the health HAL.
     Hal(hal::Hal),
 }
@@ -60,7 +60,7 @@ impl Source {
     /// HAL's errno, or 0 for nodes that cannot be read.
     fn read(&self) -> Result<Raw, i32> {
         match self {
-            Source::Nodes { dir, battery, supplies } => read_raw_for(dir, battery, supplies).ok_or(0),
+            Source::Nodes { dir, battery, supplies, .. } => read_raw_for(dir, battery, supplies).ok_or(0),
             Source::Hal(h) => {
                 h.call(hal::HEALTH_GET_INFO, &hal::parcel(hal::HEALTH), HealthInfo::decode).map(|i| from_health(&i))
             }
@@ -105,10 +105,10 @@ struct Shared {
 }
 
 impl Shared {
-    fn dir(&self) -> &str {
+    fn node_label(&self) -> (&str, &str) {
         match &self.source {
-            Source::Nodes { dir, .. } => dir,
-            Source::Hal(_) => "",
+            Source::Nodes { dir, battery, .. } => (dir, battery),
+            Source::Hal(_) => ("", "battery"),
         }
     }
 
@@ -127,7 +127,8 @@ impl Shared {
                             hal::error_text(rc)
                         );
                     } else {
-                        br_error!("battery: {}/battery/capacity cannot be read: iOS keeps the last level", self.dir());
+                        let (dir, battery) = self.node_label();
+                        br_error!("battery: {dir}/{battery}/capacity cannot be read: iOS keeps the last level");
                     }
                 }
                 s.read_failed = true;
@@ -187,9 +188,10 @@ impl Battery {
         let mut units = Units::for_current(o.current_unit);
 
         let mut found = None;
+        let mut hal_why: Option<String> = None;
         let want_treble = hw::select(Bridge::Battery, o.backend) == Backend::Treble;
         if want_treble {
-            let why = match hal::Hal::open(o.binder.as_deref(), hal::HEALTH_INSTANCE, hal::HEALTH) {
+            hal_why = match hal::Hal::open(o.binder.as_deref(), hal::HEALTH_INSTANCE, hal::HEALTH) {
                 Ok(h) => {
                     let source = Source::Hal(h);
                     match source.read() {
@@ -202,27 +204,39 @@ impl Battery {
                 }
                 Err(why) => Some(why),
             };
-            if let Some(why) = why {
-                if !hw::missing(Bridge::Battery, &why) {
-                    return None;
-                }
-            }
         }
         if found.is_some() {
             units = Units { current_fixed: true, current_ua: true }; // HealthInfo's current is in microamps by definition
         }
         let (source, raw) = match found {
             Some(f) => f,
-            None => {
-                if let Some(raw) = read_raw(&dir, &supplies) {
-                    (Source::Nodes { dir: dir.clone(), battery: "battery".into(), supplies }, raw)
-                } else if want_treble {
-                    if let Some((battery, discovered, raw)) = read_raw_treble(&dir) {
-                        (Source::Nodes { dir: dir.clone(), battery, supplies: discovered }, raw)
+            None if want_treble => {
+                // When AIDL IHealth is unavailable (HIDL-only Treble vendors or stripped GSIs before healthd),
+                // allow vendor-neutral Treble power_supply discovery even when hw-backend-fallback=0.
+                // A bare "battery" node without Linux's power_supply `type` attribute stays gated behind
+                // hw::missing() as the Samsung fallback.
+                let why = hal_why.as_deref().unwrap_or("health HAL unavailable");
+                let treble_sysfs = read_raw_treble(&dir).filter(|(bat, _, _)| {
+                    bat != "battery" || std::path::Path::new(&dir).join(bat).join("type").is_file()
+                });
+                if let Some((battery, discovered, raw)) = treble_sysfs {
+                    br_info!("hw: battery: treble: {why}; using vendor-neutral Treble power_supply ({dir}/{battery})");
+                    (Source::Nodes { dir: dir.clone(), battery, supplies: discovered, treble: true }, raw)
+                } else {
+                    if !hw::missing(Bridge::Battery, why) {
+                        return None;
+                    }
+                    if let Some(raw) = read_raw(&dir, &supplies) {
+                        (Source::Nodes { dir: dir.clone(), battery: "battery".into(), supplies, treble: false }, raw)
                     } else {
                         br_info!("battery: off: no readable {dir}/battery/capacity");
                         return None;
                     }
+                }
+            }
+            None => {
+                if let Some(raw) = read_raw(&dir, &supplies) {
+                    (Source::Nodes { dir: dir.clone(), battery: "battery".into(), supplies, treble: false }, raw)
                 } else {
                     br_info!("battery: off: no readable {dir}/battery/capacity");
                     return None;
@@ -287,11 +301,11 @@ impl Battery {
         self.shared.wake.notify_all();
     }
 
-    /// Treble when the health HAL is read, Samsung for the nodes.
+    /// Treble when the health HAL or vendor-neutral Treble power_supply nodes are read, Samsung for the Samsung nodes.
     pub fn backend(&self) -> Backend {
         match self.shared.source {
-            Source::Hal(_) => Backend::Treble,
-            Source::Nodes { .. } => Backend::Samsung,
+            Source::Hal(_) | Source::Nodes { treble: true, .. } => Backend::Treble,
+            Source::Nodes { treble: false, .. } => Backend::Samsung,
         }
     }
 

@@ -1826,6 +1826,8 @@ fn drm_copy_centers_1080x2340_guest_on_1440x3120_panel() {
         atomic: None,
         w: PANEL_W,
         h: PANEL_H,
+        mm_width: 0,
+        mm_height: 0,
         stride: PANEL_STRIDE,
         panel_vrr: None,
         closed: false,

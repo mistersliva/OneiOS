@@ -17,7 +17,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use onebridges::battery::Units;
 use onebridges::thermal::{
     cpu_list, cpu_ticks, decide as thermal_decide, level_name as thermal_level_name, Limits as ThermalLimits,
-    Sensors as ThermalSensors, UNKNOWN as THERMAL_UNKNOWN,
+    Sensors as ThermalSensors, TrebleZones, UNKNOWN as THERMAL_UNKNOWN,
 };
 use serde::Serialize;
 use serde_json::json;
@@ -172,6 +172,8 @@ struct HostSample {
     memory: Memory,
     policies: Vec<Policy>,
     thermal_sensors: Option<ThermalSensors>,
+    treble_zones: Option<TrebleZones>,
+    battery_supply: String,
     thermal_state: Option<&'static str>,
     soc_c: Option<f64>,
     case_c: Option<f64>,
@@ -231,6 +233,14 @@ impl HostSample {
         let gpu_max = number::<u64>(&root.join("sys/class/kgsl/kgsl-3d0/max_gpuclk")).map(|hz| hz / 1_000_000);
         let thermal_root = if root == Path::new("/") { "" } else { root.to_str().unwrap_or("") };
         let thermal_sensors = ThermalSensors::find(thermal_root);
+        let treble_zones = if thermal_sensors.is_none() { TrebleZones::find(thermal_root) } else { None };
+        let battery_supply = if root.join("sys/class/power_supply/battery/capacity").is_file() {
+            "battery".to_owned()
+        } else {
+            onebridges::hw::treble::discover_power_supplies(&root.join("sys/class/power_supply"))
+                .battery
+                .unwrap_or_else(|| "battery".to_owned())
+        };
         Self {
             last: None,
             ticks: Vec::new(),
@@ -240,6 +250,8 @@ impl HostSample {
             memory: Memory::default(),
             policies,
             thermal_sensors,
+            treble_zones,
+            battery_supply,
             thermal_state: None,
             soc_c: None,
             case_c: None,
@@ -288,11 +300,15 @@ impl HostSample {
             .and_then(|s| s.split_whitespace().next()?.trim_end_matches('%').parse::<u32>().ok())
             .filter(|&percent| percent <= 100)
             .map(f64::from);
-        let battery = root.join("sys/class/power_supply/battery");
+        let battery = root.join("sys/class/power_supply").join(&self.battery_supply);
         self.battery_pct = number::<u32>(&battery.join("capacity")).filter(|&pct| pct <= 100);
         self.battery_ma = number::<i64>(&battery.join("current_now")).map(|value| self.battery_units.current_ma(value));
-        if let Some(sensors) = &self.thermal_sensors {
-            let raw = sensors.read();
+        let raw_opt = if let Some(sensors) = &self.thermal_sensors {
+            Some(sensors.read())
+        } else {
+            self.treble_zones.as_ref().map(|tz| tz.read().0)
+        };
+        if let Some(raw) = raw_opt {
             let temp = |v: i32| (v != THERMAL_UNKNOWN).then(|| f64::from(v) / 10.0);
             self.soc_c = temp(raw.soc);
             self.case_c = temp(raw.skin);
@@ -1917,5 +1933,34 @@ mod tests {
         assert_eq!(lines.len(), RECENT_LINES);
         assert!(!formatted.contains("supersecret"));
         assert_eq!(lines.last().copied(), Some("[  12.000] xnuhost I ikernel: camera ready"));
+    }
+
+    #[test]
+    fn host_sample_falls_back_to_treble_zones_and_power_supply() {
+        let fixture = Fixture::new();
+        let root = &fixture.0;
+        let tz0 = root.join("sys/class/thermal/thermal_zone0");
+        let tz1 = root.join("sys/class/thermal/thermal_zone1");
+        let bat = root.join("sys/class/power_supply/mtk-gauge");
+        for dir in [&tz0, &tz1, &bat] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(tz0.join("type"), "BIG\n").unwrap();
+        fs::write(tz0.join("temp"), "62000\n").unwrap();
+        fs::write(tz1.join("type"), "virtual-skin\n").unwrap();
+        fs::write(tz1.join("temp"), "40500\n").unwrap();
+        fs::write(bat.join("type"), "Battery\n").unwrap();
+        fs::write(bat.join("capacity"), "84\n").unwrap();
+        fs::write(bat.join("current_now"), "-500000\n").unwrap();
+        fs::write(bat.join("temp"), "335\n").unwrap();
+
+        let mut host = HostSample::new(root);
+        host.refresh(root, Instant::now(), 4);
+        assert_eq!(host.soc_c, Some(62.0));
+        assert_eq!(host.case_c, Some(40.5));
+        assert_eq!(host.battery_c, Some(33.5));
+        assert_eq!(host.battery_pct, Some(84));
+        assert_eq!(host.battery_ma, Some(-500));
+        assert_eq!(host.thermal_state, Some("light"));
     }
 }

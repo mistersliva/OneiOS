@@ -220,10 +220,12 @@ pub struct NetUplink {
 }
 
 impl NetUplink {
-    /// Starts the takeover uplink manager using default interface `wlan0`, writing `<scratch>/resolv.conf` and
-    /// `<scratch>/uplink.state` (and `<root_parent>/network-v4` when `root_parent` is given).
+    /// Starts the takeover uplink manager using the discovered primary Wi-Fi STA interface (falling back to `"wlan0"`),
+    /// writing `<scratch>/resolv.conf` and `<scratch>/uplink.state` (and `<root_parent>/network-v4` when
+    /// `root_parent` is given).
     pub fn start(scratch: &str, root_parent: Option<&str>, s24_ultra: bool) -> Option<Self> {
-        Self::start_with_iface("wlan0", scratch, root_parent, s24_ultra)
+        let iface = onebridges::hw::treble::discover_wifi_iface("").unwrap_or_else(|| "wlan0".to_owned());
+        Self::start_with_iface(&iface, scratch, root_parent, s24_ultra)
     }
 
     /// Starts the takeover uplink manager for a specific Wi-Fi interface name (normally `"wlan0"`).

@@ -22,7 +22,7 @@ use onecamera::backend_hal::{
 use onecamera::link::Camera;
 use xh_core::{loge, logi};
 
-use crate::config::GpuLevel;
+use crate::config::{GpuLevel, Haptics};
 
 use super::baseband_link::BasebandServer;
 use super::brightness_link::BrightnessServer;
@@ -43,10 +43,20 @@ use super::panel::Panel;
 use super::pen_link::{PenConfig, PenMode, PenReader};
 use super::scanout_link::ScanoutReceiver;
 use super::sensors::{Rates, Sensors};
-use super::thermal_link::{AlsCallback, Environment, ThermalAlsLink, ThermalConfig};
+use super::thermal_link::{AlsCallback, Environment, ReturnCallback, ThermalAlsLink, ThermalConfig};
 use super::touch::{Reader, WakePolicy};
 use super::unixlink::{self, Watch};
 use super::wire::{self, TorchRequest, TorchStatus};
+
+/// Cloneable/Debug wrapper around [`ReturnCallback`] so [`Paths`] remains `Clone + Debug`.
+#[derive(Clone)]
+pub struct ReturnHook(pub ReturnCallback);
+
+impl std::fmt::Debug for ReturnHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ReturnHook(..)")
+    }
+}
 
 /// Where the bridge finds its helpers and ikernel's sockets.
 #[derive(Clone, Debug)]
@@ -63,7 +73,13 @@ pub struct Paths {
     pub torch_mode: TorchMode,
     pub s24_ultra: bool,
     pub s25_ultra: bool,
+    /// Session runs in Android takeover (`SessionMode::Takeover`), enabling the mandatory 55 °C battery safeguard.
+    pub takeover: bool,
+    /// Optional return callback for the mandatory 55 °C battery safeguard (standalone GSI falls back to SIGTERM).
+    pub on_return: Option<ReturnHook>,
     pub touch_wake: WakePolicy,
+    /// Haptics mode (`haptics=auto|sim|off`).
+    pub haptics: Haptics,
     /// Host-served haptics socket (`<parent of ikernel-root>/haptic.sock`, empty to disable in tests)
     pub haptic_socket: String,
     /// Where the microphone FIFOs go (`<parent of ikernel-root>`, `mic_link.rs`; empty: no microphone for iOS)
@@ -135,7 +151,10 @@ impl Default for Paths {
             torch_mode: TorchMode::SysfsFirst,
             s24_ultra: false,
             s25_ultra: false,
+            takeover: false,
+            on_return: None,
             touch_wake: WakePolicy::Disabled,
+            haptics: Haptics::Auto,
             haptic_socket: String::new(),
             mic_dir: String::new(),
             mic_headroom_db: mic_link::DEFAULT_HEADROOM_DB,
@@ -484,6 +503,9 @@ impl Bridge {
         let tcfg = ThermalConfig {
             case_first: self.paths.s24_ultra && std::env::var_os("ONEIOS_THERMAL_SOC").is_none(),
             s25_ultra: self.paths.s25_ultra,
+            takeover: self.paths.takeover,
+            battery_safeguard: true,
+            on_return: self.paths.on_return.as_ref().map(|h| h.0.clone()),
             pressure_file: (!self.paths.thermal_level_file.is_empty()).then(|| self.paths.thermal_level_file.clone()),
             guest_pressure_file: (!self.paths.guest_thermal_level_file.is_empty())
                 .then(|| self.paths.guest_thermal_level_file.clone()),
@@ -503,16 +525,14 @@ impl Bridge {
         self.environmental_mask.store(available, Ordering::Relaxed);
         *self.sensors.lock().unwrap_or_else(|e| e.into_inner()) = s;
         if !self.paths.haptic_socket.is_empty() {
-            *self.haptic.lock().unwrap_or_else(|e| e.into_inner()) =
-                HapticServer::start(self.paths.haptic_socket.clone());
-        }
-        if !self.paths.mic_dir.is_empty() {
-            // Its own helper process: the speaker's never waits on the microphone's reads, nor the other way round.
-            let helper = format!("{}/oneios-audio", self.paths.bin);
-            let open: mic_link::OpenBackend =
-                Box::new(move || AudioHelper::spawn(&helper).map(|h| Arc::new(h) as Arc<dyn AudioBackend>));
-            *self.mic.lock().unwrap_or_else(|e| e.into_inner()) =
-                MicLink::start(self.paths.mic_dir.clone().into(), self.paths.mic_headroom_db, open);
+            *self.haptic.lock().unwrap_or_else(|e| e.into_inner()) = match self.paths.haptics {
+                Haptics::Off => {
+                    logi!("ikernel: haptics: off (haptics=off): iOS gets no actuator");
+                    None
+                }
+                Haptics::Sim => HapticServer::start_sim(self.paths.haptic_socket.clone()),
+                Haptics::Auto => HapticServer::start(self.paths.haptic_socket.clone()),
+            };
         }
         if !self.paths.camera_socket.is_empty() {
             let helper = format!("{}/oneios-camera", self.paths.bin);
@@ -559,7 +579,7 @@ impl Bridge {
                 self.brightness_link.lock().unwrap_or_else(|e| e.into_inner()).is_some(),
             );
             let haptics = state_of(
-                !self.paths.haptic_socket.is_empty(),
+                self.paths.haptics != Haptics::Off && !self.paths.haptic_socket.is_empty(),
                 self.haptic.lock().unwrap_or_else(|e| e.into_inner()).is_some(),
             );
             let dt2w = self.input.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|r| r.dt2w_enabled());
@@ -726,9 +746,6 @@ impl Bridge {
         }
         if let Some(mut h) = self.haptic.lock().unwrap_or_else(|e| e.into_inner()).take() {
             h.stop();
-        }
-        if let Some(mut m) = self.mic.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            m.stop();
         }
         if let Some(a) = self.audio.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = a.stop(true);

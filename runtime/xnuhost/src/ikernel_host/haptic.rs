@@ -330,6 +330,12 @@ impl HapticServer {
         Self::start_with(path, haptic)
     }
 
+    /// Starts listening on `path` backed by the stand-in simulated actuator (`haptics=sim`).
+    pub fn start_sim(path: String) -> Option<Self> {
+        let haptic = Arc::new(Haptic::open_sim()?);
+        Self::start_with(path, haptic)
+    }
+
     pub fn start_with(path: String, haptic: Arc<Haptic>) -> Option<Self> {
         let listener = match bind_seqpacket(&path) {
             Ok(fd) => fd,
