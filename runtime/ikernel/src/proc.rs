@@ -1452,6 +1452,7 @@ fn enter_image(path_in: &CStr, argv_in: *const *const c_char, envp_in: *const *c
         }
         log_program(base_cstr);
     }
+    threads::select_process_tier(path_cstr.to_bytes());
     apply_ui_sched_tier(path_cstr.to_bytes());
 
     // SAFETY: fcntl(0, F_GETFD) has no preconditions.

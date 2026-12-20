@@ -13,7 +13,7 @@ use core::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 use crate::darwin;
 use crate::features::{self, Feature};
-use crate::global::{cbuf, Global};
+use crate::global::Global;
 use crate::ipc;
 use crate::kevent;
 use crate::lock::{futex_call, Hold, Lock};
@@ -87,6 +87,8 @@ unsafe fn set_port_slot(x18: u64, port: u32) {
 pub enum ProcessSchedTier {
     /// `backboardd` and `SpringBoard`: interactive/UI/completion threads run at nice -8.
     CompositorOrShell,
+    /// Keep legacy QoS at the UI baseline on hosts without utilization clamps.
+    UiFloor,
     /// Foreground apps (`/Applications/*`, `/var/containers/Bundle/Application/*`, excluding `.appex/`).
     ForegroundApp,
     /// Heavy wallpaper/poster extensions (`*PosterExtension*`, `PosterBoard`): capped at nice >= +4.
@@ -99,7 +101,7 @@ impl ProcessSchedTier {
     /// Baseline nice for the process's main thread and unspecified plain `pthread_create` threads.
     pub fn baseline_nice(self) -> c_int {
         match self {
-            ProcessSchedTier::CompositorOrShell => -8,
+            ProcessSchedTier::CompositorOrShell | ProcessSchedTier::UiFloor => -8,
             ProcessSchedTier::ForegroundApp => -4,
             ProcessSchedTier::BackgroundPoster => 4,
             ProcessSchedTier::Default => 0,
@@ -133,10 +135,32 @@ pub fn classify_process_sched_tier(path: &[u8]) -> ProcessSchedTier {
     ProcessSchedTier::Default
 }
 
+static UI_FLOOR: AtomicBool = AtomicBool::new(false);
+static PROCESS_TIER: AtomicI32 = AtomicI32::new(ProcessSchedTier::Default as i32);
+
+pub fn set_ui_nice_floor(enabled: bool) {
+    UI_FLOOR.store(enabled, Ordering::Relaxed);
+}
+
+// Fork inherits the parent's tier. Recompute only at image replacement,
+// instead of scanning the executable path on every workqueue dispatch.
+pub fn select_process_tier(path: &[u8]) {
+    let mut tier = classify_process_sched_tier(path);
+    if tier == ProcessSchedTier::CompositorOrShell && UI_FLOOR.load(Ordering::Relaxed) {
+        tier = ProcessSchedTier::UiFloor;
+    }
+    PROCESS_TIER.store(tier as i32, Ordering::Relaxed);
+}
+
 fn current_process_sched_tier() -> ProcessSchedTier {
-    // SAFETY: g_exe_path is updated at exec before guest threads run and NUL-terminated.
-    let path = cbuf(unsafe { &*crate::g_exe_path.get() }).to_bytes();
-    classify_process_sched_tier(path)
+    use ProcessSchedTier::*;
+    match PROCESS_TIER.load(Ordering::Relaxed) {
+        v if v == CompositorOrShell as i32 => CompositorOrShell,
+        v if v == UiFloor as i32 => UiFloor,
+        v if v == ForegroundApp as i32 => ForegroundApp,
+        v if v == BackgroundPoster as i32 => BackgroundPoster,
+        _ => Default,
+    }
 }
 
 /// Lowest nice allowed in the ikernel tree under `RLIMIT_NICE = 28` (no `CAP_SYS_NICE`).
@@ -161,8 +185,9 @@ const kBasePriDefault: i32 = 31;
 pub fn nice_for_qos(tier: ProcessSchedTier, qos: u32, is_manager: bool) -> c_int {
     let eff_qos = if is_manager { kQosUserInteractive } else { qos };
     let n = match tier {
-        ProcessSchedTier::CompositorOrShell => match eff_qos {
+        ProcessSchedTier::CompositorOrShell | ProcessSchedTier::UiFloor => match eff_qos {
             kQosUserInteractive | kQosUserInitiated => -8,
+            kQosLegacy | 0 if tier == ProcessSchedTier::UiFloor => -8,
             kQosLegacy | 0 => -6,
             kQosUtility => 0,
             kQosBackground => 6,
@@ -1589,6 +1614,9 @@ mod tests {
         assert_eq!(nice_for_qos(ProcessSchedTier::CompositorOrShell, kQosUserInitiated, false), -8);
         assert_eq!(nice_for_qos(ProcessSchedTier::CompositorOrShell, 0, true), -8);
         assert_eq!(nice_for_qos(ProcessSchedTier::CompositorOrShell, kQosLegacy, false), -6);
+        assert_eq!(nice_for_qos(ProcessSchedTier::UiFloor, kQosLegacy, false), -8);
+        assert_eq!(nice_for_qos(ProcessSchedTier::UiFloor, kQosUtility, false), 0);
+        assert_eq!(nice_for_qos(ProcessSchedTier::UiFloor, kQosBackground, false), 6);
         assert!(nice_for_qos(ProcessSchedTier::CompositorOrShell, kQosUtility, false) >= 0);
         assert!(nice_for_qos(ProcessSchedTier::CompositorOrShell, kQosBackground, false) >= 6);
         assert!(nice_for_qos(ProcessSchedTier::CompositorOrShell, kQosMaintenance, false) >= 10);

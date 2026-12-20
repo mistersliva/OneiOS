@@ -2766,6 +2766,12 @@ When `HWCAP_FPHP` is missing, the same page rewriter replaces half-to-integer an
 register moves with ARMv8.0 lane-zero moves. The reverse integer-to-half direction still uses
 the emulator to mask the high bits. The startup line `isa_compat:` lists the detected gaps.
 
+On this phone, default QoS in SpringBoard and backboardd retains CFS nice -8.
+Utility and background QoS still lower priority. Each image selects its scheduling
+tier at exec and children inherit it until exec. On kernels rejecting the clamp
+ABI with E2BIG, xnuhost stops repeating the UI thread scan. The thermal limits,
+KGSL floor control, realtime policy and Android fallback are unchanged.
+
 On phone boots a host thread in launchd handles threshold-based memory-object
 collection for all guest processes. A shared futex coalesces requests while
 the worker checks mappings. This keeps a scan of every guest process's maps
