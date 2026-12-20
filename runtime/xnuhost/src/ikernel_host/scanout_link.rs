@@ -45,6 +45,8 @@ pub const MAGIC_RELEASED: u32 = 0x4c52_534f; // "OSRL"
 pub const FLAG_ACQUIRE_FENCE: u32 = 1 << 0;
 /// `READY` flag bit 0: xnuhost owns the panel and flips frames.
 pub const FLAG_SHOWING: u32 = 1 << 0;
+/// `READY` flag bit 3: KMS rejected a non-linear modifier; GPU host must recreate scanout buffers as linear (`0`).
+pub const FLAG_REQUIRE_LINEAR: u32 = 1 << 3;
 /// `RELEASED` flag bit 0: one release sync_file fd is attached.
 pub const FLAG_RELEASE_FENCE: u32 = 1 << 0;
 
@@ -589,7 +591,7 @@ impl ScanoutBackend for DrmScanoutBackend {
         display::test_hdr_buffer(fb)
     }
     fn showing(&self) -> bool {
-        display::drm_atomic_ready()
+        display::drm_scanout_ready()
     }
 
     fn refresh_mhz(&self) -> u32 {
@@ -798,6 +800,7 @@ struct Connection {
     hello_done: bool,
     hdr_caps: u32,
     hdr_checked: bool,
+    require_linear: bool,
     last_sent_showing: Option<bool>,
     buffers: HashMap<u64, CachedBuffer>,
     failed_buffers: HashSet<u64>,
@@ -821,6 +824,7 @@ impl Connection {
             hello_done: false,
             hdr_caps: 0,
             hdr_checked: false,
+            require_linear: false,
             last_sent_showing: None,
             buffers: HashMap::new(),
             failed_buffers: HashSet::new(),
@@ -839,6 +843,9 @@ impl Connection {
     fn send_ready(&mut self, showing: bool, refresh_mhz: u32) -> std::io::Result<()> {
         let mut pkt = Packet::ready(showing, refresh_mhz);
         pkt.flags |= self.hdr_caps;
+        if self.require_linear {
+            pkt.flags |= FLAG_REQUIRE_LINEAR;
+        }
         send_packet(self.fd.as_raw_fd(), &pkt, None)?;
         self.last_sent_showing = Some(showing);
         Ok(())
@@ -1134,6 +1141,15 @@ impl Connection {
                                 pkt.modifier,
                                 e
                             );
+                        }
+                        if pkt.modifier != 0 && e.kind() == std::io::ErrorKind::Unsupported && !self.require_linear {
+                            self.require_linear = true;
+                            loge!(
+                                "ikernel: scanout: modifier {:#018x} unsupported by KMS ({}); signaling linear fallback to gpu-host",
+                                pkt.modifier,
+                                e
+                            );
+                            let _ = self.send_ready(showing, backend.refresh_mhz());
                         }
                     }
                 }
@@ -1785,6 +1801,8 @@ mod tests {
         transfers: Vec<u32>,
         next_fb: u32,
         fail_import_for_modifier: Option<u64>,
+        unsupported_import_for_modifier: Option<u64>,
+        no_out_fence: bool,
         fail_flips_left: usize,
         failed_flip_count: usize,
         ebusy_flips_left: usize,
@@ -1849,6 +1867,12 @@ mod tests {
             if s.fail_import_for_modifier == Some(modifier) {
                 return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
             }
+            if s.unsupported_import_for_modifier == Some(modifier) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    format!("unsupported modifier {modifier:#018x}"),
+                ));
+            }
             let fb_id = s.next_fb;
             s.next_fb += 1;
             s.imported.push((fb_id, width, height, stride, modifier));
@@ -1878,6 +1902,10 @@ mod tests {
             }
             s.transfers.push(transfer);
             s.flipped.push((fb_id, in_fence_fd.is_some()));
+            if s.no_out_fence {
+                self.state.1.notify_all();
+                return Ok(None);
+            }
             // Return an unsignaled eventfd if tests want to control signaling, else a signaled one.
             let out = if let Some(preset) = s.out_fences_to_signal.pop() { preset } else { dummy_fd() };
             self.state.1.notify_all();
@@ -3095,6 +3123,119 @@ mod tests {
             assert_eq!(guard.flipped.len(), 2);
             assert!(guard.flipped[1].1);
         }
+
+        rx.stop();
+    }
+
+    #[test]
+    fn unsupported_nonlinear_modifier_signals_require_linear_once_and_flips_linear_recovery() {
+        const UBWC: u64 = 0x0500_0000_0000_0001;
+        let sock = format!("@oneios-scanout-test-linear-fallback-{}", std::process::id());
+        let (backend, state) = FakeBackend::new(60_000);
+        {
+            let mut s = state.0.lock().unwrap();
+            s.unsupported_import_for_modifier = Some(UBWC);
+            s.no_out_fence = true;
+        }
+
+        let mut rx = ScanoutReceiver::start_with_backend(&sock, backend).unwrap();
+        let client = connect_seqpacket(&sock).unwrap();
+
+        send_packet(
+            client.as_raw_fd(),
+            &Packet { magic: MAGIC_HELLO, version: PROTOCOL_VERSION, ..Default::default() },
+            None,
+        )
+        .unwrap();
+        let (ready, _) = recv_blocking(client.as_raw_fd());
+        assert_eq!((ready.magic, ready.flags), (MAGIC_READY, FLAG_SHOWING));
+
+        // First non-linear buffer fails with Unsupported -> xnuhost emits READY(SHOWING | REQUIRE_LINEAR) once.
+        let dmabuf1 = dummy_fd();
+        send_packet(
+            client.as_raw_fd(),
+            &Packet {
+                magic: MAGIC_BUFFER,
+                version: PROTOCOL_VERSION,
+                buffer: 10,
+                width: 720,
+                height: 1560,
+                stride: 2880,
+                fourcc: 0x3432_4241,
+                modifier: UBWC,
+                ..Default::default()
+            },
+            Some(dmabuf1.as_raw_fd()),
+        )
+        .unwrap();
+        let (fallback_ready, _) = recv_blocking(client.as_raw_fd());
+        assert_eq!((fallback_ready.magic, fallback_ready.flags), (MAGIC_READY, FLAG_SHOWING | FLAG_REQUIRE_LINEAR));
+
+        // A second non-linear buffer must not emit duplicate READY packets; its frame is still released cleanly.
+        let dmabuf2 = dummy_fd();
+        send_packet(
+            client.as_raw_fd(),
+            &Packet {
+                magic: MAGIC_BUFFER,
+                version: PROTOCOL_VERSION,
+                buffer: 11,
+                width: 720,
+                height: 1560,
+                stride: 2880,
+                fourcc: 0x3432_4241,
+                modifier: UBWC,
+                ..Default::default()
+            },
+            Some(dmabuf2.as_raw_fd()),
+        )
+        .unwrap();
+        send_packet(
+            client.as_raw_fd(),
+            &Packet { magic: MAGIC_FRAME, version: PROTOCOL_VERSION, buffer: 11, seq: 1, ..Default::default() },
+            None,
+        )
+        .unwrap();
+        let (rel_rejected, _) = recv_blocking(client.as_raw_fd());
+        assert_eq!((rel_rejected.magic, rel_rejected.buffer, rel_rejected.seq), (MAGIC_RELEASED, 11, 1));
+
+        // Client switches to linear (modifier 0) and presents frames cleanly (no out-fence, matching Present::Flip).
+        let dmabuf_lin1 = dummy_fd();
+        let dmabuf_lin2 = dummy_fd();
+        for (buf_id, fd) in [(20u64, &dmabuf_lin1), (21u64, &dmabuf_lin2)] {
+            send_packet(
+                client.as_raw_fd(),
+                &Packet {
+                    magic: MAGIC_BUFFER,
+                    version: PROTOCOL_VERSION,
+                    buffer: buf_id,
+                    width: 720,
+                    height: 1560,
+                    stride: 2880,
+                    fourcc: 0x3432_4241,
+                    modifier: 0,
+                    ..Default::default()
+                },
+                Some(fd.as_raw_fd()),
+            )
+            .unwrap();
+        }
+        send_packet(
+            client.as_raw_fd(),
+            &Packet { magic: MAGIC_FRAME, version: PROTOCOL_VERSION, buffer: 20, seq: 2, ..Default::default() },
+            None,
+        )
+        .unwrap();
+        send_packet(
+            client.as_raw_fd(),
+            &Packet { magic: MAGIC_FRAME, version: PROTOCOL_VERSION, buffer: 21, seq: 3, ..Default::default() },
+            None,
+        )
+        .unwrap();
+        // Frame 2 is released without a fence once Frame 3 commits (Present::Flip out_fence == None path).
+        let (rel2, fence2) = recv_blocking(client.as_raw_fd());
+        assert_eq!((rel2.magic, rel2.buffer, rel2.seq, rel2.flags), (MAGIC_RELEASED, 20, 2, 0));
+        assert!(fence2.is_none());
+        assert_eq!(state.0.lock().unwrap().flipped.len(), 2);
 
         rx.stop();
     }

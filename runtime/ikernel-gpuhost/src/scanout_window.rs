@@ -17,7 +17,7 @@ use std::collections::VecDeque;
 use std::ffi::{c_int, c_void};
 use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 use crate::ndk::{
@@ -35,14 +35,115 @@ pub(crate) fn ready_refresh_mhz(scanout: &Scanout) -> u32 {
     }
 }
 
-/// A request or override alone cannot establish that gralloc produced a Qualcomm UBWC layout.
-pub(crate) fn gralloc_modifier(usage: u64, confirmed_ubwc: Option<bool>, request: Option<u64>) -> Option<u64> {
+/// Resolved `libui.so` `android::GraphicBufferMapper` symbols for querying non-Qualcomm DRM format modifiers
+/// (Mali/Exynos/MediaTek/PowerVR), matching `external/ikernel-oneios/gpu/host/vulkan_shim.c`.
+#[cfg(target_pointer_width = "64")]
+struct GrallocMapperApi {
+    get_modifier: unsafe extern "C" fn(*mut c_void, *const c_void, *mut u64) -> i32,
+    get_instance: Option<unsafe extern "C" fn() -> *mut c_void>,
+    instance_ptr: *const *mut c_void,
+}
+
+#[cfg(target_pointer_width = "64")]
+// SAFETY: resolved function pointers and singleton pointer in `libui.so` are process-global and thread-safe.
+unsafe impl Send for GrallocMapperApi {}
+#[cfg(target_pointer_width = "64")]
+unsafe impl Sync for GrallocMapperApi {}
+
+#[cfg(target_pointer_width = "64")]
+static GRALLOC_MAPPER: OnceLock<Option<GrallocMapperApi>> = OnceLock::new();
+
+#[cfg(target_pointer_width = "64")]
+fn load_gralloc_mapper() -> Option<GrallocMapperApi> {
+    // Only inspect an already-loaded `libui.so` (`RTLD_NOLOAD | RTLD_LAZY`) so stripped GSIs and Linux hosts never
+    // trigger side effects trying to pull in `libui.so`.
+    unsafe {
+        let mut libui = libc::dlopen(c"libui.so".as_ptr(), libc::RTLD_NOLOAD | libc::RTLD_LAZY);
+        if libui.is_null() {
+            libui = libc::dlopen(c"/system/lib64/libui.so".as_ptr(), libc::RTLD_NOLOAD | libc::RTLD_LAZY);
+        }
+        if libui.is_null() {
+            return None;
+        }
+        let sym_mod = libc::dlsym(
+            libui,
+            c"_ZN7android19GraphicBufferMapper22getPixelFormatModifierEPK13native_handlePm".as_ptr(),
+        );
+        let sym_get = libc::dlsym(libui, c"_ZN7android9SingletonINS_19GraphicBufferMapperEE11getInstanceEv".as_ptr());
+        let sym_ptr = libc::dlsym(libui, c"_ZN7android9SingletonINS_19GraphicBufferMapperEE9sInstanceE".as_ptr());
+        if sym_mod.is_null() || (sym_get.is_null() && sym_ptr.is_null()) {
+            libc::dlclose(libui);
+            return None;
+        }
+        Some(GrallocMapperApi {
+            get_modifier: std::mem::transmute::<
+                *mut c_void,
+                unsafe extern "C" fn(*mut c_void, *const c_void, *mut u64) -> i32,
+            >(sym_mod),
+            get_instance: (!sym_get.is_null())
+                .then(|| std::mem::transmute::<*mut c_void, unsafe extern "C" fn() -> *mut c_void>(sym_get)),
+            instance_ptr: sym_ptr as *const *mut c_void,
+        })
+    }
+}
+
+/// Queries `android::GraphicBufferMapper::getPixelFormatModifier` from an already-loaded `libui.so` to obtain the
+/// true DRM modifier of a non-Qualcomm gralloc handle (Mali/Exynos/MediaTek/PowerVR).
+pub(crate) unsafe fn query_gralloc_pixel_format_modifier(handle: *const ndk::NativeHandle) -> Option<u64> {
+    #[cfg(target_pointer_width = "64")]
+    {
+        if handle.is_null() {
+            return None;
+        }
+        let api = GRALLOC_MAPPER.get_or_init(load_gralloc_mapper).as_ref()?;
+        let inst = if let Some(get_inst) = api.get_instance {
+            get_inst()
+        } else if !api.instance_ptr.is_null() {
+            *api.instance_ptr
+        } else {
+            std::ptr::null_mut()
+        };
+        if inst.is_null() {
+            return None;
+        }
+        let mut modifier: u64 = 0;
+        if (api.get_modifier)(inst, handle as *const c_void, &mut modifier) == 0 {
+            Some(modifier)
+        } else {
+            None
+        }
+    }
+    #[cfg(not(target_pointer_width = "64"))]
+    {
+        let _ = handle;
+        None
+    }
+}
+
+/// Resolves the DRM format modifier for a gralloc buffer:
+/// - Qualcomm `private_handle_t` confirmation (`confirmed_ubwc = Some(..)`) stays authoritative;
+/// - When `confirmed_ubwc` is `None` (non-Qualcomm gralloc: Mali/Exynos/MediaTek/PowerVR), prefers the true DRM
+///   modifier returned by `GraphicBufferMapper::getPixelFormatModifier` (`mapper_modifier`) before falling back to
+///   `DRM_FORMAT_MOD_LINEAR`.
+pub(crate) fn gralloc_modifier_with_mapper(
+    usage: u64,
+    confirmed_ubwc: Option<bool>,
+    mapper_modifier: Option<u64>,
+    request: Option<u64>,
+) -> Option<u64> {
     match confirmed_ubwc {
         Some(true) if request != Some(scanout::DRM_FORMAT_MOD_LINEAR) => Some(scanout::DRM_FORMAT_MOD_QCOM_COMPRESSED),
         Some(true) => None,
+        Some(false) => Some(scanout::DRM_FORMAT_MOD_LINEAR),
         None if usage & scanout::USAGE_QCOM_UBWC != 0 => None,
-        _ => Some(scanout::DRM_FORMAT_MOD_LINEAR),
+        None => Some(mapper_modifier.unwrap_or(scanout::DRM_FORMAT_MOD_LINEAR)),
     }
+}
+
+/// A request or override alone cannot establish that gralloc produced a Qualcomm UBWC layout.
+#[cfg(test)]
+pub(crate) fn gralloc_modifier(usage: u64, confirmed_ubwc: Option<bool>, request: Option<u64>) -> Option<u64> {
+    gralloc_modifier_with_mapper(usage, confirmed_ubwc, None, request)
 }
 
 /// Qualcomm gralloc disables UBWC on buffers requested with CPU access. The host never maps these buffers.
@@ -187,6 +288,7 @@ struct AllocSpec {
     format: u32,
     usage: u64,
     count: usize,
+    modifier: Option<u64>,
 }
 
 struct BufferSlot {
@@ -262,6 +364,8 @@ impl SlotAllocator for GrallocAllocator {
             return Err("allocated AHardwareBuffer has no dma-buf fd".into());
         };
         let handle_ubwc = unsafe { ndk::native_handle_qcom_ubwc(handle) };
+        let mapper_mod =
+            if handle_ubwc.is_none() { unsafe { query_gralloc_pixel_format_modifier(handle) } } else { None };
         let mut id: u64 = 0;
         let mut desc = AHardwareBufferDesc::default();
         unsafe {
@@ -271,7 +375,9 @@ impl SlotAllocator for GrallocAllocator {
         if id == 0 {
             id = anwb as usize as u64;
         }
-        let Some(modifier) = gralloc_modifier(req.usage | desc.usage, handle_ubwc, modifier_override) else {
+        let Some(modifier) =
+            gralloc_modifier_with_mapper(req.usage | desc.usage, handle_ubwc, mapper_mod, modifier_override)
+        else {
             unsafe { release(ahb) };
             if modifier_override != Some(scanout::DRM_FORMAT_MOD_LINEAR) {
                 return self.alloc_slot(width, height, format, usage, Some(scanout::DRM_FORMAT_MOD_LINEAR));
@@ -314,13 +420,14 @@ struct WinState {
 }
 
 impl WinState {
-    fn current_spec(&self) -> AllocSpec {
+    fn current_spec(&self, modifier: Option<u64>) -> AllocSpec {
         AllocSpec {
             width: if self.width != 0 { self.width } else { self.default_width },
             height: if self.height != 0 { self.height } else { self.default_height },
             format: if self.format != 0 { self.format } else { AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM },
             usage: self.usage | DEFAULT_USAGE,
             count: self.target_count,
+            modifier,
         }
     }
 
@@ -344,7 +451,7 @@ impl WinState {
         modifier: Option<u64>,
         say: fn(&str),
     ) -> bool {
-        let spec = self.current_spec();
+        let spec = self.current_spec(modifier);
         if self.allocated_spec == Some(spec) && !self.slots.is_empty() {
             return true;
         }
@@ -407,6 +514,14 @@ struct ScanoutWindowInner {
 }
 
 impl ScanoutWindowInner {
+    fn effective_modifier(&self) -> Option<u64> {
+        if self.scanout.require_linear() {
+            Some(scanout::DRM_FORMAT_MOD_LINEAR)
+        } else {
+            self.modifier
+        }
+    }
+
     unsafe fn from_raw<'a>(w: *const RawANativeWindow) -> &'a Self {
         &*(w as *const Self)
     }
@@ -578,8 +693,9 @@ impl ScanoutWindow {
         if caps == 0 {
             return 0;
         }
-        let spec = inner.state.lock().unwrap_or_else(|e| e.into_inner()).current_spec();
-        match inner.allocator.alloc_slot(spec.width, spec.height, scanout::RGB10A2, spec.usage, inner.modifier) {
+        let modifier = inner.effective_modifier();
+        let spec = inner.state.lock().unwrap_or_else(|e| e.into_inner()).current_spec(modifier);
+        match inner.allocator.alloc_slot(spec.width, spec.height, scanout::RGB10A2, spec.usage, modifier) {
             Ok(slot) => {
                 let checked = inner.scanout.check_hdr(&slot.layout, slot.dmabuf);
                 inner.allocator.free_slot(slot);
@@ -767,7 +883,7 @@ unsafe extern "C" fn anw_perform(
         }
         NATIVE_WINDOW_TRY_ALLOCATE_BUFFERS => {
             let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
-            if st.ensure_allocated(inner.allocator.as_ref(), &inner.scanout, inner.modifier, inner.say) {
+            if st.ensure_allocated(inner.allocator.as_ref(), &inner.scanout, inner.effective_modifier(), inner.say) {
                 0
             } else {
                 -libc::ENOMEM
@@ -812,7 +928,7 @@ unsafe extern "C" fn anw_dequeue_buffer(
     if st.closed {
         return -libc::ENODEV;
     }
-    if !st.ensure_allocated(inner.allocator.as_ref(), &inner.scanout, inner.modifier, inner.say) {
+    if !st.ensure_allocated(inner.allocator.as_ref(), &inner.scanout, inner.effective_modifier(), inner.say) {
         return -libc::ENOMEM;
     }
     let timeout_ns = st.dequeue_timeout_ns;
@@ -997,6 +1113,147 @@ mod tests {
         assert_eq!(scanout_usage(DEFAULT_USAGE, scanout::RGB10A2, Some(ubwc)), DEFAULT_USAGE);
         assert_eq!(scanout_usage(DEFAULT_USAGE | scanout::USAGE_QCOM_UBWC, rgba, Some(linear)), DEFAULT_USAGE | 2);
         assert_eq!(scanout_usage(DEFAULT_USAGE, rgba, None), DEFAULT_USAGE);
+
+        // Non-Qualcomm gralloc: GraphicBufferMapper::getPixelFormatModifier supplies true modifier before linear fallback.
+        const AFBC: u64 = 0x0800_0000_0000_0011;
+        assert_eq!(gralloc_modifier_with_mapper(DEFAULT_USAGE, None, Some(AFBC), None), Some(AFBC));
+        assert_eq!(gralloc_modifier_with_mapper(DEFAULT_USAGE, None, Some(linear), None), Some(linear));
+        assert_eq!(gralloc_modifier_with_mapper(DEFAULT_USAGE, None, None, None), Some(linear));
+        // Qualcomm handle confirmation still takes precedence over mapper_modifier.
+        assert_eq!(gralloc_modifier_with_mapper(DEFAULT_USAGE, Some(true), Some(AFBC), None), Some(ubwc));
+        assert_eq!(gralloc_modifier_with_mapper(DEFAULT_USAGE, Some(false), Some(AFBC), None), Some(linear));
+        // USAGE_QCOM_UBWC without Qualcomm handle confirmation remains unverifiable.
+        assert_eq!(
+            gralloc_modifier_with_mapper(DEFAULT_USAGE | scanout::USAGE_QCOM_UBWC, None, Some(ubwc), Some(ubwc)),
+            None
+        );
+    }
+
+    #[test]
+    fn require_linear_signal_recreates_scanout_window_slots_as_linear_once() {
+        let mut sv = [-1i32; 2];
+        assert_eq!(
+            unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0, sv.as_mut_ptr()) },
+            0
+        );
+        let peer = unsafe { OwnedFd::from_raw_fd(sv[1]) };
+        let scanout = Scanout::new(
+            scanout::Config {
+                address: scanout::Address::Fd(sv[0]),
+                width: 720,
+                height: 1560,
+                refresh_mhz: 60_000,
+                images: 2,
+                modifier: None,
+            },
+            silent,
+        );
+        scanout.ensure_link();
+        let mut buf = [0u8; scanout::PACKET_SIZE];
+        assert_eq!(
+            unsafe { libc::recv(peer.as_raw_fd(), buf.as_mut_ptr() as *mut c_void, buf.len(), 0) as usize },
+            scanout::PACKET_SIZE
+        );
+        let mut ready = scanout::Packet::new(scanout::READY);
+        ready.flags = scanout::SHOWING;
+        ready.refresh_mhz = 60_000;
+        let enc = ready.encode();
+        assert_eq!(
+            unsafe { libc::send(peer.as_raw_fd(), enc.as_ptr() as *const c_void, enc.len(), 0) as usize },
+            enc.len()
+        );
+        assert!(scanout.wait_showing(Duration::from_secs(1)));
+
+        let freed = Arc::new(AtomicUsize::new(0));
+        let win = ScanoutWindow::with_allocator(
+            Box::new(FakeAllocator { next_id: AtomicU64::new(1), freed: freed.clone() }),
+            720,
+            1560,
+            2,
+            scanout.clone(),
+            None,
+            Arc::new(AtomicU64::new(0)),
+            silent,
+        );
+        let raw = win.as_native_window() as *mut RawANativeWindow;
+        unsafe {
+            // Initial frame uses non-linear UBWC modifier.
+            let mut b1: *mut c_void = std::ptr::null_mut();
+            let mut f1: c_int = 0;
+            assert_eq!(anw_dequeue_buffer(raw, &mut b1, &mut f1), 0);
+            assert_eq!(anw_queue_buffer(raw, b1, -1), 0);
+
+            let mut p1 = [0u8; scanout::PACKET_SIZE];
+            let mut p2 = [0u8; scanout::PACKET_SIZE];
+            assert_eq!(libc::recv(peer.as_raw_fd(), p1.as_mut_ptr() as *mut c_void, p1.len(), 0) as usize, p1.len());
+            assert_eq!(libc::recv(peer.as_raw_fd(), p2.as_mut_ptr() as *mut c_void, p2.len(), 0) as usize, p2.len());
+            let pkt_buf = scanout::Packet::decode(&p1).unwrap();
+            let pkt_frm = scanout::Packet::decode(&p2).unwrap();
+            assert_eq!(pkt_buf.magic, scanout::BUFFER);
+            assert_eq!(pkt_buf.modifier, scanout::DRM_FORMAT_MOD_QCOM_COMPRESSED);
+
+            // Peer rejects UBWC by sending READY(SHOWING | REQUIRE_LINEAR) and releasing the frame.
+            let mut req_lin = scanout::Packet::new(scanout::READY);
+            req_lin.flags = scanout::SHOWING | scanout::REQUIRE_LINEAR;
+            req_lin.refresh_mhz = 60_000;
+            let req_enc = req_lin.encode();
+            assert_eq!(
+                libc::send(peer.as_raw_fd(), req_enc.as_ptr() as *const c_void, req_enc.len(), 0) as usize,
+                req_enc.len()
+            );
+            let mut rel = scanout::Packet::new(scanout::RELEASED);
+            rel.buffer = pkt_frm.buffer;
+            rel.seq = pkt_frm.seq;
+            let rel_enc = rel.encode();
+            assert_eq!(
+                libc::send(peer.as_raw_fd(), rel_enc.as_ptr() as *const c_void, rel_enc.len(), 0) as usize,
+                rel_enc.len()
+            );
+
+            // Wait until scanout-link processes READY(REQUIRE_LINEAR) and releases the in-use slot.
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while !scanout.require_linear() && std::time::Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+            assert!(scanout.require_linear());
+            // Wait until slot 0 is returned so ensure_allocated can recreate the pool cleanly.
+            loop {
+                let any_in_use = {
+                    let st = (*win.inner).state.lock().unwrap();
+                    st.slots.iter().any(|s| s.in_use)
+                };
+                if !any_in_use || std::time::Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::yield_now();
+            }
+
+            // Next dequeue recreates the 2 slots with modifier = DRM_FORMAT_MOD_LINEAR (freeing old 2 slots).
+            let mut b2: *mut c_void = std::ptr::null_mut();
+            let mut f2: c_int = 0;
+            assert_eq!(anw_dequeue_buffer(raw, &mut b2, &mut f2), 0);
+            assert_eq!(freed.load(Ordering::Relaxed), 2);
+            assert_eq!(anw_queue_buffer(raw, b2, -1), 0);
+
+            // Drain FORGET for old buffer, then verify new BUFFER carries linear modifier 0.
+            let mut saw_linear_buffer = false;
+            for _ in 0..4 {
+                let mut pkt_raw = [0u8; scanout::PACKET_SIZE];
+                assert_eq!(
+                    libc::recv(peer.as_raw_fd(), pkt_raw.as_mut_ptr() as *mut c_void, pkt_raw.len(), 0) as usize,
+                    pkt_raw.len()
+                );
+                let pkt = scanout::Packet::decode(&pkt_raw).unwrap();
+                if pkt.magic == scanout::BUFFER {
+                    assert_eq!(pkt.modifier, scanout::DRM_FORMAT_MOD_LINEAR);
+                    saw_linear_buffer = true;
+                    break;
+                }
+            }
+            assert!(saw_linear_buffer);
+        }
+        drop(win);
+        drop(peer);
     }
 
     #[test]

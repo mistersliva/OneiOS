@@ -33,6 +33,8 @@ pub const ACQUIRE_FENCE: u32 = 1 << 0;
 pub const SHOWING: u32 = 1 << 0;
 pub const PQ: u32 = 2;
 pub const HLG: u32 = 4;
+/// READY flags bit 3: xnuhost rejected a non-linear modifier and requests linear (`0`) buffers.
+pub const REQUIRE_LINEAR: u32 = 1 << 3;
 pub const AB30: u32 = u32::from_le_bytes(*b"AB30");
 pub const RGB10A2: u32 = 0x2b; // AHARDWAREBUFFER_FORMAT_R10G10B10A2_UNORM
 
@@ -465,6 +467,8 @@ struct State {
     generation: u64,
     showing: bool,
     hdr_caps: u32,
+    require_linear: bool,
+    on_linear_fallback: Option<Box<dyn FnOnce() + Send>>,
     checked: u64,
     over: bool,
     last_try: Option<Instant>,
@@ -512,6 +516,8 @@ impl Scanout {
                 generation: 0,
                 showing: false,
                 hdr_caps: 0,
+                require_linear: false,
+                on_linear_fallback: None,
                 checked: 0,
                 over: false,
                 last_try: None,
@@ -532,6 +538,22 @@ impl Scanout {
 
     pub fn hdr_caps(&self) -> u32 {
         self.lock().hdr_caps
+    }
+
+    /// True once xnuhost signaled `READY` with `REQUIRE_LINEAR` after rejecting a non-linear modifier.
+    pub fn require_linear(&self) -> bool {
+        self.lock().require_linear
+    }
+
+    /// Registers a one-shot callback invoked on a helper thread when xnuhost requests linear fallback.
+    pub fn set_on_linear_fallback(&self, cb: Box<dyn FnOnce() + Send>) {
+        let mut s = self.lock();
+        if s.require_linear {
+            drop(s);
+            let _ = std::thread::Builder::new().name("scanout-linear".into()).spawn(cb);
+        } else {
+            s.on_linear_fallback = Some(cb);
+        }
     }
 
     /// Check one disposable allocation against both KMS states before making the swapchain.
@@ -839,6 +861,12 @@ impl Scanout {
                 }
                 s.showing = showing;
                 s.hdr_caps = p.flags & (PQ | HLG);
+                let mut linear_fallback_cb = None;
+                let linear_newly_requested = (p.flags & REQUIRE_LINEAR != 0) && !s.require_linear;
+                if linear_newly_requested {
+                    s.require_linear = true;
+                    linear_fallback_cb = s.on_linear_fallback.take();
+                }
                 if p.buffer != 0 {
                     s.checked = p.buffer;
                 }
@@ -847,6 +875,12 @@ impl Scanout {
                 }
                 self.image_released.notify_all();
                 drop(s);
+                if linear_newly_requested {
+                    (self.say)("the scanout: xnuhost requested linear buffers; switching to linear fallback");
+                    if let Some(cb) = linear_fallback_cb {
+                        let _ = std::thread::Builder::new().name("scanout-linear".into()).spawn(cb);
+                    }
+                }
                 if changed {
                     trace.flush(self.say);
                     (self.say)(if showing {

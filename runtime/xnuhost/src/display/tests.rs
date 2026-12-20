@@ -1824,6 +1824,9 @@ fn drm_copy_centers_1080x2340_guest_on_1440x3120_panel() {
         // at 1080x2340 and must be centered inside that buffer.
         present: Present::SetCrtc,
         atomic: None,
+        addfb2_modifiers: false,
+        scanout_flip_seq: 0,
+        scanout_flip_done: 0,
         w: PANEL_W,
         h: PANEL_H,
         mm_width: 0,

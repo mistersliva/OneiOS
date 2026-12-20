@@ -30,7 +30,9 @@ use crate::ndk::{
 };
 use crate::rvg;
 use crate::scanout::{self, Layout, Scanout};
-use crate::scanout_window::{gralloc_modifier, scanout_usage, ScanoutWindow};
+use crate::scanout_window::{
+    gralloc_modifier_with_mapper, query_gralloc_pixel_format_modifier, scanout_usage, ScanoutWindow,
+};
 
 /// 120 Hz presentation with async release-fence feedback can legitimately keep 5-6 images in flight at once
 /// (`app/jni/display.c` caches up to `kBuffers = 16`).
@@ -238,7 +240,7 @@ enum Backend {
         scanout: Arc<Scanout>,
         modifier: Option<u64>,
         last_swap_ns: Arc<AtomicU64>,
-        _direct_window: Option<ScanoutWindow>,
+        direct_window: Mutex<Option<ScanoutWindow>>,
         lock: Mutex<ScanoutState>,
     },
 }
@@ -368,10 +370,16 @@ impl DisplayOut {
                     scanout: scanout.clone(),
                     modifier,
                     last_swap_ns,
-                    _direct_window: Some(direct_win),
+                    direct_window: Mutex::new(Some(direct_win)),
                     lock: Mutex::new(ScanoutState { reader: std::ptr::null_mut(), failures: 0, dmabuf_failures: 0 }),
                 },
             });
+            let weak_out = Arc::downgrade(&out);
+            scanout.set_on_linear_fallback(Box::new(move || {
+                if let Some(out) = weak_out.upgrade() {
+                    out.replace_direct_window_linear();
+                }
+            }));
             scanout.ensure_link();
             return Some(out);
         }
@@ -385,7 +393,7 @@ impl DisplayOut {
                 scanout: scanout.clone(),
                 modifier,
                 last_swap_ns,
-                _direct_window: None,
+                direct_window: Mutex::new(None),
                 lock: Mutex::new(ScanoutState { reader: std::ptr::null_mut(), failures: 0, dmabuf_failures: 0 }),
             },
         });
@@ -433,8 +441,35 @@ impl DisplayOut {
     #[cfg(target_os = "android")]
     pub fn direct_hdr_caps(&self) -> u32 {
         match &self.backend {
-            Backend::Scanout { _direct_window: Some(window), .. } => window.hdr_caps(),
+            Backend::Scanout { direct_window, .. } => {
+                direct_window.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, ScanoutWindow::hdr_caps)
+            }
             _ => 0,
+        }
+    }
+
+    /// Replaces the active `ScanoutWindow` with a linear-modifier window when KMS rejects a non-linear modifier.
+    /// Runs on a helper thread spawned by `Scanout` so `scanout-link` stays unblocked to deliver `RELEASED` packets.
+    fn replace_direct_window_linear(&self) {
+        let Backend::Scanout { ref scanout, ref last_swap_ns, ref direct_window, .. } = self.backend else { return };
+        let Some(replace) = rvg::loaded().and_then(|r| r.android_replace_native_window) else { return };
+        let Ok(next_win) = ScanoutWindow::new(
+            self.ndk,
+            self.width,
+            self.height,
+            scanout.images(),
+            scanout.clone(),
+            Some(scanout::DRM_FORMAT_MOD_LINEAR),
+            last_swap_ns.clone(),
+            self.say,
+        ) else {
+            return;
+        };
+        let replaced = unsafe { replace(next_win.as_native_window()) };
+        if replaced {
+            let mut guard = direct_window.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Some(next_win);
+            (self.say)("the scanout: replaced direct Vulkan window with linear fallback");
         }
     }
 
@@ -461,8 +496,10 @@ impl DisplayOut {
     }
 
     pub fn compare_frames(&self) {
-        if let Backend::Scanout { scanout, _direct_window: Some(_), .. } = &self.backend {
-            scanout.compare_frames();
+        if let Backend::Scanout { scanout, direct_window, .. } = &self.backend {
+            if direct_window.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+                scanout.compare_frames();
+            }
         }
     }
 
@@ -587,13 +624,16 @@ impl DisplayOut {
             return;
         };
         let handle_ubwc = unsafe { ndk::native_handle_qcom_ubwc(handle) };
+        let mapper_mod =
+            if handle_ubwc.is_none() { unsafe { query_gralloc_pixel_format_modifier(handle) } } else { None };
         let mut id: u64 = 0;
         let mut desc = AHardwareBufferDesc::default();
         unsafe {
             (self.ndk.ahb_get_id)(buffer, &mut id);
             (self.ndk.ahb_describe)(buffer, &mut desc);
         }
-        let Some(modifier) = gralloc_modifier(desc.usage, handle_ubwc, modifier) else {
+        let eff_modifier = if scanout.require_linear() { Some(scanout::DRM_FORMAT_MOD_LINEAR) } else { modifier };
+        let Some(modifier) = gralloc_modifier_with_mapper(desc.usage, handle_ubwc, mapper_mod, eff_modifier) else {
             let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
             s.dmabuf_failures += 1;
             if s.dmabuf_failures == 1 {

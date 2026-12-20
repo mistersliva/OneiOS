@@ -52,6 +52,9 @@ pub struct Settings {
     /// (auto = `<runtime>/lib` or `<runtime>/lib/ikernel-gpu` when `libvulkan_freedreno.so` and
     /// `libidroid_vulkan.so` are staged)
     pub gpu_driver: String,
+    /// ikernel-gpu-adapt=0|1 (0): opt-in Vulkan 1.1/1.2 -> 1.3 adapter shim (`ikernel-gpuhost --adapt`) for Treble
+    /// vendor ICDs (Mali, PowerVR, older Adreno). Off by default so S24 Ultra behavior is unchanged.
+    pub gpu_adapt: bool,
     /// ikernel-panel-port=N: the panel link's TCP port on 127.0.0.1 (the audio link is N + 1)
     pub panel_port: u16,
     /// ikernel-ppi=N: the panel density iOS is told
@@ -95,6 +98,7 @@ const KEYS: &[&str] = &[
     "ikernel-program",
     "ikernel-gpu-host",
     "ikernel-gpu-driver",
+    "ikernel-gpu-adapt",
     "ikernel-panel-port",
     "ikernel-ppi",
     "ikernel-realtime",
@@ -124,6 +128,7 @@ impl Default for Settings {
             program: DEFAULT_PROGRAM.to_owned(),
             gpu_host: "auto".to_owned(),
             gpu_driver: "auto".to_owned(),
+            gpu_adapt: false,
             panel_port: DEFAULT_PANEL_PORT,
             ppi: DEFAULT_PPI,
             realtime: true,
@@ -192,6 +197,7 @@ impl Settings {
                 }
                 self.gpu_driver = path(value)?;
             }
+            "ikernel-gpu-adapt" => self.gpu_adapt = parse_bool(value)?,
             "ikernel-panel-port" => {
                 // the audio link takes the next port
                 self.panel_port = value.parse().ok().filter(|p| (1024..65535).contains(p)).ok_or(KeyError::Bad)?;
@@ -258,6 +264,7 @@ impl Settings {
                 "ikernel-program" => self.program.clone_from(&lower.program),
                 "ikernel-gpu-host" => self.gpu_host.clone_from(&lower.gpu_host),
                 "ikernel-gpu-driver" => self.gpu_driver.clone_from(&lower.gpu_driver),
+                "ikernel-gpu-adapt" => self.gpu_adapt = lower.gpu_adapt,
                 "ikernel-panel-port" => self.panel_port = lower.panel_port,
                 "ikernel-ppi" => self.ppi = lower.ppi,
                 "ikernel-realtime" => self.realtime = lower.realtime,
@@ -739,7 +746,9 @@ mod tests {
         assert!(s.gpu_deadline_submit);
         assert!(s.scanout_ubwc);
         assert!(!s.hdr);
+        assert!(!s.gpu_adapt);
         assert_eq!(s.set("ikernel-hdr", "auto"), Err(KeyError::Bad));
+        assert_eq!(s.set("ikernel-gpu-adapt", "maybe"), Err(KeyError::Bad));
 
         // Invalid values are rejected without mutating defaults.
         assert_eq!(s.set("ikernel-vsync", "2"), Err(KeyError::Bad));
@@ -776,5 +785,16 @@ mod tests {
         assert!(!s.gpu_deadline_submit, "lower layer gpu-deadline-submit=0 fills unset higher key");
         assert!(!s.hdr);
         assert!(s.scanout_ubwc, "higher layer explicit scanout-ubwc=1 beats lower layer 0");
+
+        let mut adapt_hi = Settings::default();
+        let mut adapt_lo = Settings::default();
+        adapt_lo.set("ikernel-gpu-adapt", "1").unwrap();
+        assert!(adapt_lo.gpu_adapt);
+        adapt_hi.merge_under(&adapt_lo);
+        assert!(adapt_hi.gpu_adapt);
+        let mut adapt_override = Settings::default();
+        adapt_override.set("ikernel-gpu-adapt", "0").unwrap();
+        adapt_override.merge_under(&adapt_lo);
+        assert!(!adapt_override.gpu_adapt);
     }
 }

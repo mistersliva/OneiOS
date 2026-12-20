@@ -85,7 +85,14 @@ pub fn claim_all_cpus() -> Vec<usize> {
 ///
 /// `panel` is the guest's display. With `turn` (90 or 270 degrees clockwise) the GPU host draws it turned into a window
 /// of the panel's own KMS mode, whose sides are the other way round.
-pub fn gpu_host_argv(path: &str, panel: Panel, turn: u32, driver: Option<&str>, frame_hint: bool) -> Vec<String> {
+pub fn gpu_host_argv(
+    path: &str,
+    panel: Panel,
+    turn: u32,
+    driver: Option<&str>,
+    frame_hint: bool,
+    adapt: bool,
+) -> Vec<String> {
     let mut argv = vec![
         path.to_owned(),
         "--scanout".into(),
@@ -103,6 +110,9 @@ pub fn gpu_host_argv(path: &str, panel: Panel, turn: u32, driver: Option<&str>, 
     if let Some(dir) = driver.filter(|d| !d.is_empty()) {
         argv.push("--driver".into());
         argv.push(dir.to_owned());
+    }
+    if adapt {
+        argv.push("--adapt".into());
     }
     argv.push(options::GPU_SOCKET.into());
     argv
@@ -352,22 +362,26 @@ fn follow_thread_with_exit(
 }
 
 /// Sets `IKERNEL_SCANOUT_UBWC` when not already specified:
-/// - On non-Adreno GPUs (`/dev/kgsl-3d0` absent), forces `IKERNEL_SCANOUT_UBWC=0` so `ScanoutWindow` sets
-///   `CPU_READ_RARELY` and allocates linear scanout buffers instead of importing compressed AFBC/DCC buffers as linear.
-/// - On S24 Ultra with staged Turnip and `ikernel-scanout-ubwc=1`, enables `IKERNEL_SCANOUT_UBWC=1` (unchanged).
+/// - Preserves any explicit user `IKERNEL_SCANOUT_UBWC` environment variable.
+/// - On non-S24 Ultra devices (including Adreno 610v1 / Linux 4.14 Treble phones where `/dev/kgsl-3d0` exists),
+///   non-Adreno hosts (`!has_kgsl`), or DRM drivers without `DRM_CAP_ADDFB2_MODIFIERS`, defaults
+///   `IKERNEL_SCANOUT_UBWC=0` so gralloc allocates linear scanout buffers that KMS can scan out directly.
+/// - On S24 Ultra with KGSL, `DRM_CAP_ADDFB2_MODIFIERS`, staged Turnip, and `ikernel-scanout-ubwc=1`, preserves
+///   `IKERNEL_SCANOUT_UBWC=1` (unchanged).
 fn apply_scanout_ubwc_env(
     gpu_env: &mut Vec<String>,
     settings: &Settings,
     s24_ultra: bool,
     custom_driver: bool,
     has_kgsl: bool,
+    addfb2_modifiers: bool,
 ) {
     if gpu_env.iter().any(|e| e.starts_with("IKERNEL_SCANOUT_UBWC=")) {
         return;
     }
-    if !has_kgsl {
+    if !s24_ultra || !has_kgsl || !addfb2_modifiers {
         gpu_env.push("IKERNEL_SCANOUT_UBWC=0".into());
-    } else if s24_ultra && custom_driver && settings.scanout_ubwc {
+    } else if custom_driver && settings.scanout_ubwc {
         gpu_env.push("IKERNEL_SCANOUT_UBWC=1".into());
     }
 }
@@ -664,7 +678,7 @@ fn run_children(
     let mut gpu_pid: Option<libc::pid_t> = None;
     if let Some(path) = s.gpu_host() {
         let gpu_driver = s.gpu_driver();
-        let argv = gpu_host_argv(path, panel, turn, gpu_driver, s.feature_on("frame-hint"));
+        let argv = gpu_host_argv(path, panel, turn, gpu_driver, s.feature_on("frame-hint"), s.gpu_adapt);
         let mut gpu_env = gpu_host_env_for_settings(&env, &config.runtime, gpu_driver.is_some(), s, &|d| {
             std::path::Path::new(d).is_dir()
         });
@@ -673,7 +687,15 @@ fn run_children(
         }
         queue_display_env(&mut gpu_env, s);
         let has_kgsl = Path::new("/dev/kgsl-3d0").exists();
-        apply_scanout_ubwc_env(&mut gpu_env, s, bridge.is_s24_ultra(), gpu_driver.is_some(), has_kgsl);
+        let addfb2_modifiers = display::drm_addfb2_modifiers_supported();
+        apply_scanout_ubwc_env(
+            &mut gpu_env,
+            s,
+            bridge.is_s24_ultra(),
+            gpu_driver.is_some(),
+            has_kgsl,
+            addfb2_modifiers,
+        );
         logi!("ikernel: gpu host: {}", argv.join(" "));
         // Spawn ikernel-gpuhost strictly CFS-only (rtprio=0, unbounded RLIMIT_RTTIME) so heavy shader compilation
         // (e.g. Camera Cinematic/Portrait pipelines) can never enter SCHED_FIFO or be killed by SIGXCPU (signal 24).
@@ -869,27 +891,32 @@ mod tests {
             assert_eq!(size(guest_panel(s24, *rotate)), (1440, 3120, 120, 0));
         }
         let (panel, turn) = guest_panel(fold, PanelRotate::R270);
-        let argv = gpu_host_argv("/rt/bin/ikernel-gpuhost", panel, turn, None, true).join(" ");
+        let argv = gpu_host_argv("/rt/bin/ikernel-gpuhost", panel, turn, None, true, false).join(" ");
         assert!(argv.contains("--mode 1812x2176 --scanout-turn 270 "), "{argv}");
     }
 
     #[test]
     fn gpu_host_command_line() {
         let panel = Panel { width: 1440, height: 3120, hz: 120 };
-        let a = gpu_host_argv("/rt/bin/ikernel-gpuhost", panel, 0, None, true);
+        let a = gpu_host_argv("/rt/bin/ikernel-gpuhost", panel, 0, None, true, false);
         assert_eq!(
             a.join(" "),
             "/rt/bin/ikernel-gpuhost --scanout @oneios-scanout --mode 1440x3120 @oneios-ikernel-gpu"
         );
-        let with_driver = gpu_host_argv("/rt/bin/ikernel-gpuhost", panel, 0, Some("/rt/lib"), true);
+        let with_driver = gpu_host_argv("/rt/bin/ikernel-gpuhost", panel, 0, Some("/rt/lib"), true, false);
         assert_eq!(
             with_driver.join(" "),
             "/rt/bin/ikernel-gpuhost --scanout @oneios-scanout --mode 1440x3120 --driver /rt/lib @oneios-ikernel-gpu"
         );
-        let no_hint = gpu_host_argv("/rt/bin/ikernel-gpuhost", panel, 0, Some("/rt/lib"), false);
+        let no_hint = gpu_host_argv("/rt/bin/ikernel-gpuhost", panel, 0, Some("/rt/lib"), false, false);
         assert_eq!(
             no_hint.join(" "),
             "/rt/bin/ikernel-gpuhost --scanout @oneios-scanout --mode 1440x3120 --no-frame-hint --driver /rt/lib @oneios-ikernel-gpu"
+        );
+        let with_adapt = gpu_host_argv("/rt/bin/ikernel-gpuhost", panel, 0, None, true, true);
+        assert_eq!(
+            with_adapt.join(" "),
+            "/rt/bin/ikernel-gpuhost --scanout @oneios-scanout --mode 1440x3120 --adapt @oneios-ikernel-gpu"
         );
         // Feature switch wiring: frame-hint is on by default and disabled by -frame-hint.
         let mut s = Settings::default();
@@ -1163,17 +1190,32 @@ mod tests {
 
         // Non-Adreno host (no /dev/kgsl-3d0): forces IKERNEL_SCANOUT_UBWC=0 so ScanoutWindow requests linear buffers.
         let mut non_adreno_env = Vec::new();
-        apply_scanout_ubwc_env(&mut non_adreno_env, &s, false, false, false);
+        apply_scanout_ubwc_env(&mut non_adreno_env, &s, false, false, false, true);
         assert_eq!(non_adreno_env, ["IKERNEL_SCANOUT_UBWC=0"]);
 
-        // Explicit user env override is preserved even on non-Adreno.
+        // Non-S24 Adreno host (e.g. Mi A3 SM6125 Adreno 610v1 where /dev/kgsl-3d0 exists): defaults to linear 0.
+        let mut non_s24_adreno_env = Vec::new();
+        apply_scanout_ubwc_env(&mut non_s24_adreno_env, &s, false, true, true, true);
+        assert_eq!(non_s24_adreno_env, ["IKERNEL_SCANOUT_UBWC=0"]);
+
+        // DRM device without DRM_CAP_ADDFB2_MODIFIERS: defaults to linear 0 even on S24 Ultra.
+        let mut no_mod_cap_env = Vec::new();
+        apply_scanout_ubwc_env(&mut no_mod_cap_env, &s, true, true, true, false);
+        assert_eq!(no_mod_cap_env, ["IKERNEL_SCANOUT_UBWC=0"]);
+
+        // Explicit user env override is preserved on every host.
         let mut explicit_env = vec!["IKERNEL_SCANOUT_UBWC=1".to_owned()];
-        apply_scanout_ubwc_env(&mut explicit_env, &s, false, false, false);
+        apply_scanout_ubwc_env(&mut explicit_env, &s, false, false, false, false);
         assert_eq!(explicit_env, ["IKERNEL_SCANOUT_UBWC=1"]);
 
-        // S24 Ultra with KGSL + staged Turnip keeps IKERNEL_SCANOUT_UBWC=1.
+        // S24 Ultra with KGSL + DRM_CAP_ADDFB2_MODIFIERS + staged Turnip keeps IKERNEL_SCANOUT_UBWC=1.
         let mut s24_env = Vec::new();
-        apply_scanout_ubwc_env(&mut s24_env, &s, true, true, true);
+        apply_scanout_ubwc_env(&mut s24_env, &s, true, true, true, true);
         assert_eq!(s24_env, ["IKERNEL_SCANOUT_UBWC=1"]);
+
+        // S24 Ultra without custom driver and with modifiers keeps env unset (preserving prior S24 behavior).
+        let mut s24_stock_env = Vec::new();
+        apply_scanout_ubwc_env(&mut s24_stock_env, &s, true, false, true, true);
+        assert!(s24_stock_env.is_empty());
     }
 }
