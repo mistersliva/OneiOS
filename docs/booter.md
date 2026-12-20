@@ -2766,6 +2766,11 @@ When `HWCAP_FPHP` is missing, the same page rewriter replaces half-to-integer an
 register moves with ARMv8.0 lane-zero moves. The reverse integer-to-half direction still uses
 the emulator to mask the high bits. The startup line `isa_compat:` lists the detected gaps.
 
+In a standalone GSI, the first service launch after an `androidboot.bootreason=TZ-xpu-uio`
+reset records the Linux boot ID in `session/treble-xpu-boot` and returns before GPU startup.
+This leaves ADB available for recovery. A subsequent `oneios-tool phone gsi service start`
+in the same Linux boot can start the updated runtime. The guard never changes slot metadata.
+
 On this phone, default QoS in SpringBoard and backboardd retains CFS nice -8.
 Utility and background QoS still lower priority. Each image selects its scheduling
 tier at exec and children inherit it until exec. On kernels rejecting the clamp

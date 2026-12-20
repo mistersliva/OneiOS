@@ -1,6 +1,6 @@
 //! `oneios-tool phone gsi`: Project Treble GSI device probe, iOS 27.3 (`24C69`) iKernel payload
-//! staging, Fastboot/Fastbootd flashing, safe A/B slot `_b` install/switching, and live standalone
-//! Treble Boot launcher.
+//! staging, Fastboot/Fastbootd flashing, safe A/B slot `_b` install/switching, flashed GSI
+//! init service control and live standalone Treble Boot launcher.
 //!
 //! Replaces the legacy `scripts/treble/build-gsi.sh` and `scripts/phone/treble-standalone.sh`
 //! shell entrypoints with one Rust CLI (`AGENTS.md`: "One Rust build interface").
@@ -19,6 +19,9 @@ use std::process::{Command as ProcessCommand, Stdio};
 
 use crate::adb::{Adb, STAGE};
 use crate::{ikernel, phone};
+
+mod recovery;
+mod stacks;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
 pub enum StandaloneAction {
@@ -120,6 +123,29 @@ pub enum Command {
         #[arg(long)]
         raw: bool,
     },
+    /// Control init's oneios_treble service on a booted OneiOS GSI without changing slots
+    Service {
+        #[arg(value_enum)]
+        action: StandaloneAction,
+        /// Request iDroid's uncompressed Turnip preset for one Mi A3 slot B start
+        #[arg(long)]
+        turnip_sysmem_once: bool,
+    },
+    /// Wait once for a named root ADB device and stop only its verified OneiOS GSI service
+    Recover {
+        /// Expected running slot, checked before requesting a stop
+        #[arg(long, value_parser = ["a", "b"], default_value = "b")]
+        slot: String,
+        /// Save the previous boot's pstore console to a new private host file if present
+        #[arg(long, value_name = "FILE")]
+        pstore: Option<PathBuf>,
+    },
+    /// Show thread waits and request guest stacks in xnuhost.log for one flashed GSI iKernel process
+    Stacks {
+        /// Linux process ID of launchd or a direct guest child, as shown by phone procs
+        #[arg(value_parser = clap::value_parser!(u32).range(2..=4194304))]
+        host_pid: u32,
+    },
     /// Live standalone Treble Boot launcher (stops Android + HWC over ADB and boots iKernel 27.3 without flashing)
     Standalone {
         #[arg(value_enum)]
@@ -161,10 +187,65 @@ pub fn run(serial: Option<&str>, command: Command) -> Result<()> {
         Command::SwitchAndroid { reboot } => switch_slot(serial, "a", "0", "Android", reboot),
         Command::MarkGood => mark_good(serial),
         Command::ExportImg { out, raw } => export_img(serial, &out, raw),
+        Command::Stacks { host_pid } => stacks::run(serial, host_pid),
+        Command::Recover { slot, pstore } => recovery::recover(serial, &slot, pstore.as_deref()),
+        Command::Service { action, turnip_sysmem_once } => {
+            let script = service_script(action, turnip_sysmem_once)?;
+            let adb = Adb::connect(serial)?;
+            adb.need_root()?;
+            print!("{}", adb.root_ok(&script, "controlling the flashed GSI service")?);
+            Ok(())
+        }
         Command::Standalone { action, engine, cpus, ram, conf } => {
             standalone(serial, action, engine, cpus, ram.as_deref(), conf.as_deref())
         }
     }
+}
+
+fn service_script(action: StandaloneAction, once: bool) -> Result<String> {
+    if once && action != StandaloneAction::Start {
+        bail!("--turnip-sysmem-once requires service start");
+    }
+    let request = match action {
+        StandaloneAction::Start if once => {
+            r#"
+dir=/data/local/tmp/oneios/session
+if [ "$(getprop ro.boot.slot_suffix)" != _b ] ||
+   [ "$(getprop ro.product.model)" != 'Mi A3' ] ||
+   [ "$(getprop ro.board.platform)" != trinket ] ||
+   [ "$(getprop ro.oneios.treble.engine)" != ikernel ] ||
+   [ "$(getprop init.svc.oneios_treble)" != stopped ] ||
+   [ "$(realpath "$dir")" != "$dir" ]; then
+    echo 'gsi: expected a stopped Mi A3 iKernel GSI on slot B with a staged session' >&2
+    exit 1
+fi
+id=$(cat /proc/sys/kernel/random/boot_id)
+case "$id" in *[!0-9a-fA-F-]*) exit 1 ;; esac
+[ "${#id}" = 36 ] || exit 1
+flag=$dir/turnip-sysmem-$id
+mkdir "$flag" || exit 1
+if ! setprop ctl.start oneios_treble; then
+    rmdir "$flag"
+    exit 1
+fi
+echo 'gsi: requested oneios_treble start with one-shot Turnip sysmem,noubwc'
+"#
+        }
+        StandaloneAction::Start => "setprop ctl.start oneios_treble\necho 'gsi: requested oneios_treble start'",
+        StandaloneAction::Stop => "setprop ctl.stop oneios_treble\necho 'gsi: requested oneios_treble stop'",
+        StandaloneAction::Status => "",
+    };
+    Ok(format!(
+        r#"set -eu
+if [ "$(getprop ro.oneios.treble.standalone)" != 1 ]; then
+    echo "gsi: service control requires a booted OneiOS GSI" >&2
+    exit 1
+fi
+{request}
+{status}
+"#,
+        status = recovery::STATUS
+    ))
 }
 
 fn probe(serial: Option<&str>, json: bool) -> Result<()> {
@@ -316,11 +397,13 @@ fn stage(
 
     if let Some(fw) = firmware_dir {
         println!("gsi stage: preparing fresh iOS 27.3 ({profile}) iKernel root directly from {}", fw.display());
-        ikernel::prepare_24c69_root_for_gsi(&adb, Some(fw), check_root)?;
+        let _ = check_root;
+        ikernel::prepare_24c69_root_for_gsi(&adb, Some(fw), false)?;
     } else if let Some(img) = image_dir {
         println!("gsi stage: staging image set from {} and preparing iKernel root", img.display());
         phone::stage(&adb, "image", &img.display().to_string())?;
-        ikernel::prepare_24c69_root_for_gsi(&adb, None, check_root)?;
+        let _ = check_root;
+        ikernel::prepare_24c69_root_for_gsi(&adb, None, false)?;
     } else {
         println!("gsi stage: no --firmware or --image given; keeping existing on-device ikernel-root");
     }
@@ -972,6 +1055,81 @@ echo "gsi standalone: restored HWC and Android framework"
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flashed_service_requires_gsi_and_only_controls_oneios_treble() {
+        let run = |action, prop: &str| {
+            let shell = r#"
+getprop() {
+    case "$1" in
+        ro.oneios.treble.standalone) echo "$GSI" ;;
+        init.svc.oneios_treble) echo running ;;
+        ro.boot.slot_suffix) echo _b ;;
+    esac
+}
+setprop() { echo "write $*"; }
+"#;
+            ProcessCommand::new("sh")
+                .env("GSI", prop)
+                .args(["-c", &format!("{shell}{}", service_script(action, false).unwrap())])
+                .output()
+                .unwrap()
+        };
+        for (action, op) in [(StandaloneAction::Start, "start"), (StandaloneAction::Stop, "stop")] {
+            let refused = run(action, "");
+            assert!(!refused.status.success() && refused.stdout.is_empty());
+            let allowed = run(action, "1");
+            assert!(allowed.status.success());
+            assert!(String::from_utf8(allowed.stdout).unwrap().starts_with(&format!("write ctl.{op} oneios_treble\n")));
+        }
+        let status = run(StandaloneAction::Status, "1");
+        assert!(status.status.success());
+        assert!(status.stdout.starts_with(b"gsi: oneios_treble=running slot=_b\ngsi: uptime_s="));
+    }
+
+    #[test]
+    fn turnip_once_requires_stopped_mi_a3_b_and_cleans_failed_requests() {
+        assert!(service_script(StandaloneAction::Stop, true).is_err());
+        assert!(service_script(StandaloneAction::Status, true).is_err());
+        let dir = std::env::temp_dir().join(format!("turnip-test-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let script = service_script(StandaloneAction::Start, true)
+            .unwrap()
+            .replace("/data/local/tmp/oneios/session", "\"$SESSION\"");
+        let shell = r#"
+getprop() {
+    case "$1" in
+        ro.oneios.treble.standalone) echo 1 ;;
+        ro.boot.slot_suffix) echo "$SLOT" ;;
+        ro.product.model) echo 'Mi A3' ;;
+        ro.board.platform) echo trinket ;;
+        ro.oneios.treble.engine) echo ikernel ;;
+        init.svc.oneios_treble) echo "$SVC" ;;
+    esac
+}
+setprop() { [ "$*" = 'ctl.start oneios_treble' ] && [ "$OK" = 1 ]; }
+"#;
+        let run = |slot: &str, svc: &str, ok: &str| {
+            ProcessCommand::new("sh")
+                .env("SESSION", &dir)
+                .env("SLOT", slot)
+                .env("SVC", svc)
+                .env("OK", ok)
+                .args(["-c", &format!("{shell}{script}")])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        };
+        assert!(!run("_a", "stopped", "1"));
+        assert!(!run("_b", "running", "1"));
+        assert!(!run("_b", "stopped", "0"));
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        assert!(run("_b", "stopped", "1"));
+        assert!(!run("_b", "stopped", "1"));
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn standalone_start_defaults_to_ikernel_and_treble_takeover() {

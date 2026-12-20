@@ -1510,6 +1510,26 @@ writes private `ioslog.txt`, `ioslog-health.txt`, `ioslog-keyboard.txt` and `ios
 `--keep` retains the completed raw transfer in `native/db/` for the second command even if
 decoding fails. Without it the CLI deletes the raw transfer. Keep reports and traces private.
 
+Use `$T phone gsi service status` on the booted GSI to read the init state, slot,
+uptime and boot reasons.
+`$T phone gsi service stop` and `$T phone gsi service start` request that Android init
+stop or start `oneios_treble`. Both require `ro.oneios.treble.standalone=1` and leave
+slot selection and rollback intact. Requests are asynchronous. Confirm the service
+has stopped before replacing runtime files. Follow a start with `$T phone log --follow`.
+For a reboot loop use `$T phone -s SERIAL gsi recover --slot b --pstore out/console.log`.
+The command waits once for the named root ADB device, or acts immediately if online.
+It checks the running slot and the `oneios_treble` service before requesting a stop.
+If the standalone property is still absent during early init, recovery also requires
+the exact service entry in `/system/etc/init/oneios-treble.rc`. It reports uptime,
+boot reasons and the immediate service state. Check `gsi service status` to confirm
+the asynchronous stop. This does not prevent a later init trigger or the next boot
+from starting the service. The optional `--pstore` saves up to 4 MiB of the previous
+console to a new mode-0600 file if available. Keep the file private.
+
+Run `$T phone gsi stacks HOST_PID` for launchd or a direct iKernel child. It shows thread waits
+where available and requests a guest stack dump through the process's SIGPWR handler. Look for
+`ikernel: thread` in `$T phone log` and keep the log private.
+
 For a playback stall, run [`$T phone media-waits`](port-handoff/media-waits.md) once before
 the route change and again during the stall. The command reports selected media services'
 wait classes and I/O counts. Match the process start time as well as PID before comparing

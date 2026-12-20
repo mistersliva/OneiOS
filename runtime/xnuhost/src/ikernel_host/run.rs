@@ -386,9 +386,40 @@ fn apply_scanout_ubwc_env(
     }
 }
 
+// On the standalone GSI a hard reset re-enters this oneshot service from init.
+// Leave adbd up on the first attempt after an XPU reset. An explicit service
+// start in the same Linux boot may retry without consuming another slot try.
+fn hold_after_xpu_reset(cmdline: &str, boot_id: &str, session: &Path) -> std::io::Result<bool> {
+    if !cmdline.split_ascii_whitespace().any(|s| s.eq_ignore_ascii_case("androidboot.bootreason=TZ-xpu-uio")) {
+        return Ok(false);
+    }
+    let id = boot_id.trim();
+    let mark = session.join("treble-xpu-boot");
+    if !id.is_empty() && std::fs::read_to_string(&mark).as_deref().ok() == Some(id) {
+        return Ok(false);
+    }
+    std::fs::write(mark, id)?;
+    Ok(true)
+}
+
 /// engine=ikernel: the whole session.
 pub fn main(config: &Config) -> i32 {
     let s = &config.ikernel;
+    if !config.session.is_empty() && Path::new("/system/etc/init/oneios-treble.rc").is_file() {
+        let cmdline = std::fs::read_to_string("/proc/cmdline").unwrap_or_default();
+        let id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap_or_default();
+        match hold_after_xpu_reset(&cmdline, &id, Path::new(&config.session)) {
+            Ok(false) => {}
+            Ok(true) => {
+                loge!("ikernel: GSI held after TZ-xpu-uio reset; use phone gsi service start to retry");
+                return EXIT_SETUP;
+            }
+            Err(e) => {
+                loge!("ikernel: GSI held after TZ-xpu-uio reset: cannot record the boot: {}", e);
+                return EXIT_SETUP;
+            }
+        }
+    }
     // 1. what iOS gets, while this process has one thread
     crate::session::memory::treble_oom_adj(config);
     if let Some(h) = config.host {
@@ -782,6 +813,19 @@ fn run_children(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn xpu_recovery_holds_once_per_crashed_boot() {
+        let dir = std::env::temp_dir().join(format!("oneios-xpu-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let reason = "console=tty0 androidboot.bootreason=TZ-xpu-uio quiet";
+        assert!(!hold_after_xpu_reset("androidboot.bootreason=cold", "a", &dir).unwrap());
+        assert!(hold_after_xpu_reset(reason, "a\n", &dir).unwrap());
+        assert!(!hold_after_xpu_reset(reason, "a", &dir).unwrap());
+        assert!(hold_after_xpu_reset(reason, "b", &dir).unwrap());
+        std::fs::remove_file(dir.join("treble-xpu-boot")).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn host_pdn_is_exclusive_to_a_matched_native_s25_ultra() {
