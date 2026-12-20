@@ -2782,6 +2782,12 @@ and `--phone-display 720x1560@2` (UIKit backing scale). The Rust iDroid port acc
 feeds the device tree's `/chosen/display-scale` and a changed mode invalidates the
 generated MobileGestalt display cache. Panel resolution and touch axes stay unchanged.
 
+The iOS framebuffer shim also publishes `IOMFBDisplayRefresh` at 60 Hz.
+As in iDroid, minimum and maximum are both 400,000 Mach ticks at 24 MHz and
+the two variable-step fields are zero. This describes the fixed display mode.
+Use the scanout and KMS measurements to check actual frame delivery. Higher
+refresh modes retain the previous APT timing.
+
 The Mi A3 profile defaults to a conventional notch. iKernel omits
 `island-notch-location` from the in-memory product node. A `-notch` suffix on
 the display marker refreshes the cached capability once per change.
