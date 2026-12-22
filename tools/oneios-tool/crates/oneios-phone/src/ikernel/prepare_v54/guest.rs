@@ -341,7 +341,7 @@ impl Payload {
             installed: optional(&root.join(pack::IKERNEL_ISLAND))?.is_some(),
         };
         let layout = super::super::configure_island(&fs::read(&job)?, change)?;
-        if layout.is_none() || !model.as_deref().is_some_and(|m| m.starts_with("SM-S928")) {
+        if layout.is_none() || !model.as_deref().is_some_and(super::super::home_grid_model) {
             updates.retain(|(path, _)| *path != pack::IKERNEL_ISLAND);
         }
         if let Some(bytes) = layout {

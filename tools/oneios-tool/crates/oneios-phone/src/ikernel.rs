@@ -2900,6 +2900,10 @@ enum IslandInstall<'a> {
     Home { model: Option<&'a str>, installed: bool },
 }
 
+fn home_grid_model(model: &str) -> bool {
+    model.starts_with("SM-S928") || model == "Mi A3"
+}
+
 // A runtime may supply the same signed helper for the Home grid alone.
 // Never take ownership of a user's separately installed Island or preferences.
 fn configure_island(bytes: &[u8], install: IslandInstall<'_>) -> Result<Option<Vec<u8>>> {
@@ -2932,7 +2936,7 @@ fn configure_island(bytes: &[u8], install: IslandInstall<'_>) -> Result<Option<V
     let model = match install {
         IslandInstall::Manual(model) => Some(model),
         IslandInstall::Home { model, installed } => {
-            let eligible = model.filter(|m| m.starts_with("SM-S928"));
+            let eligible = model.filter(|m| home_grid_model(m));
             if !managed
                 && (eligible.is_none()
                     || installed
@@ -4066,6 +4070,10 @@ mod tests {
             assert_eq!(env["ONEIOS_HOME_GRID"], s(flag));
         };
         check(&active, &format!("/other:{ISLAND_LIB}"), "1");
+        let compact = home(&original, Some("Mi A3"), false).unwrap();
+        check(&compact, &format!("/other:{ISLAND_LIB}"), "1");
+        assert!(home(&original, Some("Mi A3 Lite"), false).is_none());
+        check(&home(&compact, None, true).unwrap(), "/other", "0");
         let stock = home(&active, None, true).unwrap();
         check(&stock, "/other", "0");
         assert_eq!(home(&stock, model, true).unwrap(), active);
