@@ -1446,6 +1446,36 @@ fn macho_header(fd: c_int, guest_path: &CStr, filetype: u32, file_size: u64) -> 
     macho::commands_in_file(header.sizeofcmds, limit).then_some((base, limit, header))
 }
 
+/// Returns `Some(cryptid)` if the Mach-O command table contains a FairPlay-encrypted range
+/// (`LC_ENCRYPTION_INFO` `0x21` or `LC_ENCRYPTION_INFO_64` `0x2c`) with `cryptid != 0` and
+/// `cryptsize != 0`. Native `iKernel` has no Apple FairPlay decryption keys, so callers must
+/// fail cleanly (`ENOEXEC`) rather than mapping ciphertext into executable guest memory.
+fn find_fairplay_cryptid(cmds: &[u8], ncmds: u32, sizeofcmds: u32) -> Option<u32> {
+    let mut off: u32 = 0;
+    for _ in 0..ncmds {
+        let mut cmd = 0u32;
+        let size = macho::command_at(cmds, sizeofcmds, off, &mut cmd);
+        if size == 0 {
+            return None;
+        }
+        let min_sz = match cmd {
+            0x21 => 20, // LC_ENCRYPTION_INFO: cmd, cmdsize, cryptoff, cryptsize, cryptid
+            0x2c => 24, // LC_ENCRYPTION_INFO_64: + pad
+            _ => 0,
+        };
+        if min_sz != 0 && size >= min_sz {
+            let c = &cmds[off as usize..(off + size) as usize];
+            let cryptsize = rd_u32(&c[12..]);
+            let cryptid = rd_u32(&c[16..]);
+            if cryptid != 0 && cryptsize != 0 {
+                return Some(cryptid);
+            }
+        }
+        off += size;
+    }
+    None
+}
+
 fn map_macho(guest_path: &CStr, filetype: u32, out: &mut Image) -> c_int {
     let mut host = [0u8; path::kMax];
     let mut canonical = [0u8; path::kMax];
@@ -1487,6 +1517,15 @@ fn map_macho(guest_path: &CStr, filetype: u32, out: &mut Image) -> c_int {
         )
     };
     if rn != sizeofcmds as isize {
+        unsafe { libc::close(fd) };
+        return 8;
+    }
+    if let Some(cryptid) = find_fairplay_cryptid(&cmds, ncmds, sizeofcmds) {
+        logf!(
+            "ikernel: loader: %s is FairPlay-encrypted (cryptid=%u); cannot execute without decryption",
+            guest_path.as_ptr(),
+            cryptid as libc::c_uint
+        );
         unsafe { libc::close(fd) };
         return 8;
     }
@@ -2098,5 +2137,29 @@ mod tests {
         register_file(0x1_0000_0001, 42, c"/usr/lib/dyld");
         assert_eq!(known_path(0x0000_0001, 42), Some(c"/usr/lib/dyld"));
         assert_eq!(known_path(0x0000_0001, 43), None);
+    }
+
+    #[test]
+    fn detects_fairplay_encrypted_macho_load_commands() {
+        let mut unencrypted = Vec::new();
+        unencrypted.extend_from_slice(&0x2cu32.to_le_bytes()); // LC_ENCRYPTION_INFO_64
+        unencrypted.extend_from_slice(&24u32.to_le_bytes());
+        unencrypted.extend_from_slice(&16384u32.to_le_bytes()); // cryptoff
+        unencrypted.extend_from_slice(&32768u32.to_le_bytes()); // cryptsize
+        unencrypted.extend_from_slice(&0u32.to_le_bytes()); // cryptid = 0
+        unencrypted.extend_from_slice(&0u32.to_le_bytes()); // pad
+        assert_eq!(find_fairplay_cryptid(&unencrypted, 1, unencrypted.len() as u32), None);
+
+        let mut enc64 = unencrypted.clone();
+        enc64[16..20].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(find_fairplay_cryptid(&enc64, 1, enc64.len() as u32), Some(1));
+
+        let mut enc32 = Vec::new();
+        enc32.extend_from_slice(&0x21u32.to_le_bytes()); // LC_ENCRYPTION_INFO
+        enc32.extend_from_slice(&20u32.to_le_bytes());
+        enc32.extend_from_slice(&4096u32.to_le_bytes());
+        enc32.extend_from_slice(&16384u32.to_le_bytes());
+        enc32.extend_from_slice(&1u32.to_le_bytes());
+        assert_eq!(find_fairplay_cryptid(&enc32, 1, enc32.len() as u32), Some(1));
     }
 }

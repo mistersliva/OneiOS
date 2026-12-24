@@ -15,6 +15,8 @@
 use std::path::Path;
 use std::sync::Arc;
 
+static GUEST_RESTART_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 use onebridges::hw::host_device::host_read;
 use xh_core::{loge, logi};
 
@@ -504,7 +506,16 @@ pub fn main(config: &Config) -> i32 {
     let on_return = (!config.session.is_empty()).then(|| {
         Box::new(move || control_link::request_session_return(&session)) as Box<dyn Fn() -> std::io::Result<()> + Send>
     });
-    let mut control = match ControlLink::start(
+    GUEST_RESTART_REQUESTED.store(false, std::sync::atomic::Ordering::SeqCst);
+    let on_restart = Some(Box::new(move || {
+        GUEST_RESTART_REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
+        // SAFETY: sends SIGTERM to our own PID so supervisor::wait cleanly stops ikernel/gpu-host before exec.
+        if unsafe { libc::kill(libc::getpid(), libc::SIGTERM) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }) as Box<dyn Fn() -> std::io::Result<()> + Send>);
+    let mut control = match ControlLink::start_with_restart(
         Path::new(&s.root),
         Path::new(host_root),
         device,
@@ -521,6 +532,7 @@ pub fn main(config: &Config) -> i32 {
             ..ControlReports::default()
         },
         on_return,
+        on_restart,
     ) {
         Ok(link) => Some(link),
         Err(err) => {
@@ -711,6 +723,22 @@ fn wire_panel_color_with(panel: &super::panel::Panel, apply: impl Fn(Option<[f32
     panel.set_on_color(Some(Box::new(apply)));
 }
 
+/// Resolves native `iKernel` compatibility environment flags from `config` and SAPD staging state.
+fn ikernel_compat_flags(config: &Config, sapd: bool, has_activation_shim: bool) -> (bool, bool, bool, bool, bool) {
+    let compat_on = !crate::config::boot_arg_is_zero(&config.boot_args, "oneios-appleid-compat");
+    let fairplay_on = !crate::config::boot_arg_is_zero(&config.boot_args, "oneios-fairplay");
+    let store_dl_on =
+        config.boot_args.split_whitespace().filter_map(|tok| tok.strip_prefix("oneios-store-download=")).next_back()
+            == Some("1");
+    let activation_ready = sapd && compat_on && has_activation_shim;
+    let (prod_fuses, warn_missing_activation) = match config.identity_production_fuses {
+        crate::config::ProductionFusesMode::Off => (false, false),
+        crate::config::ProductionFusesMode::Auto => (activation_ready, false),
+        crate::config::ProductionFusesMode::On => (true, !activation_ready),
+    };
+    (compat_on, store_dl_on, fairplay_on, prod_fuses, warn_missing_activation)
+}
+
 fn run_children(
     config: &Config,
     policy: &Policy,
@@ -795,6 +823,18 @@ fn run_children(
     features_env(&mut ik_env, s);
     set_env_var(&mut ik_env, "ONEIOS_S25_PDN", if bridge.s25_pdn() { "1" } else { "0" });
     set_env_var(&mut ik_env, "ONEIOS_NATIVE_SAPD", if sapd { "1" } else { "0" });
+    let (compat_on, store_dl_on, fairplay_on, prod_fuses, warn_missing_activation) =
+        ikernel_compat_flags(config, sapd, sapd && super::sapd::activation_shim_staged(config));
+    if warn_missing_activation {
+        logi!(
+            "ikernel: identity: WARNING: identity-production-fuses=1 forced without active liboneios-activation.dylib; \
+             mobileactivationd may fail activation"
+        );
+    }
+    set_env_var(&mut ik_env, "ONEIOS_IKERNEL_APPLEID_COMPAT", if compat_on { "1" } else { "0" });
+    set_env_var(&mut ik_env, "ONEIOS_IKERNEL_STORE_DOWNLOAD", if store_dl_on { "1" } else { "0" });
+    set_env_var(&mut ik_env, "ONEIOS_IKERNEL_FAIRPLAY", if fairplay_on { "1" } else { "0" });
+    set_env_var(&mut ik_env, "ONEIOS_IKERNEL_PROD_FUSES", if prod_fuses { "1" } else { "0" });
     set_env_var(&mut ik_env, "IDROID_ENVIRONMENT_SENSORS", &bridge.environmental_mask().to_string());
     if bridge.pen_stylus_active() {
         set_env_var(&mut ik_env, "IDROID_PEN", "1");
@@ -838,6 +878,14 @@ fn run_children(
     let n = supervisor::kill_all();
     let code = supervisor::exit_code(end);
     logi!("ikernel: end: {} process(es) killed, exit {}", n, code);
+    if GUEST_RESTART_REQUESTED.load(std::sync::atomic::Ordering::SeqCst) {
+        // Release host bridges cleanly before exec'ing /proc/self/exe in place (O_CLOEXEC releases control flock).
+        bridge.stop();
+        logi!("ikernel: restarting xnuhost in place (guest requested restart)");
+        let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+        let err = std::os::unix::process::CommandExt::exec(std::process::Command::new("/proc/self/exe").args(&args));
+        loge!("ikernel: restart exec /proc/self/exe failed: {}", err);
+    }
     code
 }
 
@@ -896,6 +944,31 @@ mod tests {
 
         config.sensors = crate::config::Sensors::Off;
         assert!(sensor_hub_options(&config).is_none());
+    }
+
+    #[test]
+    fn ikernel_compat_flags_gate_production_fuses_and_opt_in_store_download() {
+        use crate::config::ProductionFusesMode;
+
+        let mut config = Config::default();
+        // Default: compat=1, store_download=0, fairplay=1; auto fuses stay off without staged activation shim.
+        assert_eq!(ikernel_compat_flags(&config, false, false), (true, false, true, false, false));
+        assert_eq!(ikernel_compat_flags(&config, true, false), (true, false, true, false, false));
+        // Staged SAPD + activation shim enables auto production fuses.
+        assert_eq!(ikernel_compat_flags(&config, true, true), (true, false, true, true, false));
+
+        // Explicit boot-arg overrides (last word wins).
+        config.boot_args = "oneios-store-download=1 oneios-fairplay=0".into();
+        assert_eq!(ikernel_compat_flags(&config, true, true), (true, true, false, true, false));
+
+        config.boot_args = "oneios-appleid-compat=0 oneios-store-download=1 oneios-store-download=0".into();
+        assert_eq!(ikernel_compat_flags(&config, true, true), (false, false, true, false, false));
+
+        // Forced production fuses warn when activation shim is not active.
+        config.boot_args.clear();
+        config.identity_production_fuses = ProductionFusesMode::On;
+        assert_eq!(ikernel_compat_flags(&config, false, false), (true, false, true, true, true));
+        assert_eq!(ikernel_compat_flags(&config, true, true), (true, false, true, true, false));
     }
 
     #[test]

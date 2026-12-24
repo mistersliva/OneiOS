@@ -775,6 +775,17 @@ fn guest_env(gpath: &CStr, out: &mut [*const c_char; kGuestEnvCap]) -> usize {
             );
         }
     }
+    if wants_store_download_env(
+        gpath.to_bytes(),
+        NATIVE_SAPD.load(Ordering::Relaxed),
+        APPLEID_COMPAT.load(Ordering::Relaxed),
+        STORE_DOWNLOAD.load(Ordering::Relaxed),
+    ) && !env_has_key(&out[..n], b"ONEIOS_STORE_DOWNLOAD=")
+        && n < out.len()
+    {
+        out[n] = kStoreDownloadEnv.as_ptr();
+        n += 1;
+    }
     n
 }
 
@@ -812,16 +823,32 @@ static g_ultra_island_logged: AtomicBool = AtomicBool::new(false);
 // xnuhost publishes this only with both session mounts in place. Resolve it once before fork.
 // Keep the catalog client separate from account authentication, provisioning and protected media.
 static NATIVE_SAPD: AtomicBool = AtomicBool::new(false);
-const MESCAL: &[u8] = b"/private/var/oneios/native-sapd/lib/libhakios-mescal.dylib";
+static APPLEID_COMPAT: AtomicBool = AtomicBool::new(true);
+static STORE_DOWNLOAD: AtomicBool = AtomicBool::new(false);
+
+const kMescalDylibPath: &CStr = c"/private/var/oneios/native-sapd/lib/libhakios-mescal.dylib";
+const kAppleIdDylibPath: &CStr = c"/private/var/oneios/native-sapd/lib/liboneios-appleid.dylib";
+const kActivationDylibPath: &CStr = c"/private/var/oneios/native-sapd/lib/liboneios-activation.dylib";
+const kLocationDylibPath: &CStr = c"/private/var/oneios/native-sapd/lib/liboneios-location.dylib";
+const kFairPlayDylibPath: &CStr = c"/private/var/oneios/native-sapd/lib/liboneios-fairplay.dylib";
+const kStoreDownloadEnv: &CStr = c"ONEIOS_STORE_DOWNLOAD=1";
+
+fn strip_cryptex_prefix(path: &[u8]) -> &[u8] {
+    path.strip_prefix(b"/private/preboot/Cryptexes/OS")
+        .or_else(|| path.strip_prefix(b"/System/Cryptexes/OS"))
+        .unwrap_or(path)
+}
+
+fn is_system_guest_binary(path: &[u8]) -> bool {
+    let p = strip_cryptex_prefix(path);
+    p.starts_with(b"/System/") || p.starts_with(b"/Applications/") || p.starts_with(b"/usr/")
+}
 
 fn mescal_client(path: &[u8], enabled: bool) -> bool {
     if !enabled {
         return false;
     }
-    let path = path
-        .strip_prefix(b"/private/preboot/Cryptexes/OS")
-        .or_else(|| path.strip_prefix(b"/System/Cryptexes/OS"))
-        .unwrap_or(path);
+    let path = strip_cryptex_prefix(path);
     matches!(path,
         b"/Applications/AppStore.app/AppStore"
         // 24B156 StocksKit signs quote requests inside Stocks itself.
@@ -831,6 +858,8 @@ fn mescal_client(path: &[u8], enabled: bool) -> bool {
         | b"/Applications/Weather.app/Extensions/WeatherWidget.appex/WeatherWidget"
         | b"/Applications/Weather.app/Extensions/WeatherFace.appex/WeatherFace"
         | b"/Applications/Music.app/Music"
+        | b"/System/Library/Frameworks/Accounts.framework/Support/accountsd"
+        | b"/System/Library/Frameworks/Accounts.framework/accountsd"
         | b"/System/Library/PrivateFrameworks/AppStoreDaemon.framework/Support/appstored"
         | b"/System/Library/PrivateFrameworks/AppleMediaServices.framework/amsaccountsd"
         | b"/System/Library/PrivateFrameworks/iTunesStore.framework/Support/itunesstored"
@@ -841,22 +870,27 @@ fn mescal_client(path: &[u8], enabled: bool) -> bool {
     )
 }
 
-fn service_dylib(program: &CStr) -> Option<&'static [u8]> {
-    let path = program.to_bytes();
-    if mescal_client(path, NATIVE_SAPD.load(Ordering::Relaxed)) {
-        logf!("ikernel: sapd: Mescal client requested for %s", program.as_ptr());
-        return Some(MESCAL);
+fn wants_store_download_env(path: &[u8], sapd_on: bool, compat_on: bool, download_on: bool) -> bool {
+    if !sapd_on || !compat_on || !download_on || !is_system_guest_binary(path) {
+        return false;
     }
-    let camera_zoom = wants_camera_zoom(path, true);
-    if camera_zoom.is_some() && camera_zoom_dylib_exists() {
-        return camera_zoom;
-    }
-    wants_ultra_island_dylib(path, is_program_base(path, b"SpringBoard") && ultra_island_dylib_exists())
+    matches!(program_base(path), b"accountsd" | b"appstored" | b"itunesstored" | b"amsaccountsd" | b"AppStore")
 }
 
-fn ultra_island_dylib_exists() -> bool {
+#[derive(Clone, Copy, Default)]
+struct CompatAvail {
+    mescal: bool,
+    appleid: bool,
+    activation: bool,
+    location: bool,
+    fairplay: bool,
+    camera_zoom: bool,
+    ultra_island: bool,
+}
+
+fn guest_regular_file_exists(cpath: &CStr) -> bool {
     let mut hp = [0u8; path::kMax];
-    if path::resolve(kUltraIslandDylibPath, true, &mut hp, None, None) != 0 {
+    if path::resolve(cpath, true, &mut hp, None, None) != 0 {
         return false;
     }
     // SAFETY: hp is NUL-terminated by path::resolve.
@@ -866,23 +900,86 @@ fn ultra_island_dylib_exists() -> bool {
             && (st.st_mode & libc::S_IFMT) == libc::S_IFREG
             && libc::access(hp.as_ptr().cast(), libc::R_OK) == 0
     }
+}
+
+fn classify_service_dylibs(
+    path: &[u8],
+    sapd_on: bool,
+    compat_on: bool,
+    avail: CompatAvail,
+    out: &mut [&'static [u8]; 2],
+) -> usize {
+    let mut n = 0usize;
+    if sapd_on && is_system_guest_binary(path) {
+        let leaf = program_base(path);
+        if leaf == b"fairplayd.H2" && avail.fairplay {
+            out[0] = kFairPlayDylibPath.to_bytes();
+            return 1;
+        }
+        if mescal_client(path, true) && avail.mescal {
+            out[n] = kMescalDylibPath.to_bytes();
+            n += 1;
+        }
+        if compat_on {
+            if matches!(
+                leaf,
+                b"akd" | b"adid" | b"accountsd" | b"appstored" | b"itunesstored" | b"amsaccountsd" | b"AppStore"
+            ) && avail.appleid
+            {
+                out[n] = kAppleIdDylibPath.to_bytes();
+                n += 1;
+            } else if leaf == b"mobileactivationd" && avail.activation {
+                out[n] = kActivationDylibPath.to_bytes();
+                n += 1;
+            } else if leaf == b"locationd" && avail.location {
+                out[n] = kLocationDylibPath.to_bytes();
+                n += 1;
+            }
+        }
+        if n != 0 {
+            return n;
+        }
+    }
+    if let Some(cam) = wants_camera_zoom(path, avail.camera_zoom) {
+        out[0] = cam;
+        return 1;
+    }
+    if let Some(island) = wants_ultra_island_dylib(path, avail.ultra_island) {
+        out[0] = island;
+        return 1;
+    }
+    0
+}
+
+fn service_dylibs(program: &CStr, out: &mut [&'static [u8]; 2]) -> usize {
+    let path = program.to_bytes();
+    let sapd_on = NATIVE_SAPD.load(Ordering::Relaxed);
+    let compat_on = APPLEID_COMPAT.load(Ordering::Relaxed);
+    let avail = CompatAvail {
+        mescal: sapd_on && guest_regular_file_exists(kMescalDylibPath),
+        appleid: sapd_on && compat_on && guest_regular_file_exists(kAppleIdDylibPath),
+        activation: sapd_on && compat_on && guest_regular_file_exists(kActivationDylibPath),
+        location: sapd_on && compat_on && guest_regular_file_exists(kLocationDylibPath),
+        fairplay: sapd_on && guest_regular_file_exists(kFairPlayDylibPath),
+        camera_zoom: wants_camera_zoom(path, true).is_some() && camera_zoom_dylib_exists(),
+        ultra_island: is_program_base(path, b"SpringBoard") && ultra_island_dylib_exists(),
+    };
+    let n = classify_service_dylibs(path, sapd_on, compat_on, avail, out);
+    if sapd_on && n != 0 && out[0] != kCameraZoomDylibPath.to_bytes() && out[0] != kUltraIslandDylibPath.to_bytes() {
+        logf!("ikernel: sapd-compat: injecting %zu shim(s) into %s", n, program.as_ptr());
+    }
+    n
+}
+
+fn ultra_island_dylib_exists() -> bool {
+    guest_regular_file_exists(kUltraIslandDylibPath)
 }
 
 fn wants_ultra_island_dylib(path: &[u8], exists: bool) -> Option<&'static [u8]> {
     (exists && is_program_base(path, b"SpringBoard")).then_some(kUltraIslandDylibPath.to_bytes())
 }
 fn camera_zoom_dylib_exists() -> bool {
-    let mut hp = [0u8; path::kMax];
-    if path::resolve(kCameraZoomDylibPath, true, &mut hp, None, None) != 0 {
-        return false;
-    }
-    // SAFETY: hp is NUL-terminated by path::resolve.
-    let mut st: libc::stat = unsafe { core::mem::zeroed() };
-    unsafe {
-        libc::stat(hp.as_ptr().cast(), &mut st) == 0
-            && (st.st_mode & libc::S_IFMT) == libc::S_IFREG
-            && libc::access(hp.as_ptr().cast(), libc::R_OK) == 0
-    }
+    guest_regular_file_exists(kCameraZoomDylibPath)
 }
 
 fn wants_camera_zoom(path: &[u8], exists: bool) -> Option<&'static [u8]> {
@@ -932,12 +1029,12 @@ unsafe fn find_env_value(envp: *mut *mut c_char, key_eq: &[u8]) -> Option<*const
 /// `extra`: strings appended to the copy (--guest-env, for every program's environment).
 unsafe fn copy_strings(arr: u64, extra: &[*const c_char]) -> *mut *mut c_char {
     // SAFETY: forwarded with no dylib insertion.
-    unsafe { copy_env_strings(arr, extra, None) }
+    unsafe { copy_env_strings(arr, extra, &[]) }
 }
 
 /// Like `copy_strings`, additionally preserving explicit guest `CA_DISABLE_APT=` overrides and
-/// merging an optional `DYLD_INSERT_LIBRARIES` path without shadowing an existing entry.
-unsafe fn copy_env_strings(arr: u64, extra: &[*const c_char], insert_dylib: Option<&[u8]>) -> *mut *mut c_char {
+/// merging optional `DYLD_INSERT_LIBRARIES` paths without shadowing existing entries.
+unsafe fn copy_env_strings(arr: u64, extra: &[*const c_char], insert_dylibs: &[&[u8]]) -> *mut *mut c_char {
     let v = arr as *const u64;
     let mut n = 0usize;
     // SAFETY: v is null or a NUL-terminated array of guest string pointers.
@@ -947,7 +1044,7 @@ unsafe fn copy_env_strings(arr: u64, extra: &[*const c_char], insert_dylib: Opti
                 n += 1;
             }
         }
-        let extra_cap = extra.len() + usize::from(insert_dylib.is_some());
+        let extra_cap = extra.len() + usize::from(!insert_dylibs.is_empty());
         let r = libc::calloc(n + extra_cap + 1, core::mem::size_of::<*mut c_char>()).cast::<*mut c_char>();
         let mut out_len = 0usize;
         let mut guest_has_ca_disable_apt = false;
@@ -966,7 +1063,7 @@ unsafe fn copy_env_strings(arr: u64, extra: &[*const c_char], insert_dylib: Opti
             *r.add(out_len) = libc::strdup(s);
             out_len += 1;
         }
-        if let Some(dylib) = insert_dylib {
+        for &dylib in insert_dylibs {
             let mut merged = false;
             for i in 0..out_len {
                 let bytes = CStr::from_ptr(*r.add(i)).to_bytes();
@@ -982,6 +1079,7 @@ unsafe fn copy_env_strings(arr: u64, extra: &[*const c_char], insert_dylib: Opti
             if !merged {
                 let entry = merge_dyld_insert_entry(b"", dylib);
                 *r.add(out_len) = libc::strdup(entry.as_ptr().cast());
+                out_len += 1;
             }
         }
         r
@@ -1098,6 +1196,12 @@ pub fn shared_slot(name: &CStr, size: usize) -> *mut c_void {
 /// Sets up the process table with the first process (pid 1, task 0).
 pub fn init_first(pid: i32) {
     NATIVE_SAPD.store(pid == 1 && std::env::var("ONEIOS_NATIVE_SAPD").as_deref() == Ok("1"), Ordering::Relaxed);
+    APPLEID_COMPAT.store(
+        pid == 1 && std::env::var("ONEIOS_IKERNEL_APPLEID_COMPAT").map(|v| v != "0").unwrap_or(true),
+        Ordering::Relaxed,
+    );
+    STORE_DOWNLOAD
+        .store(pid == 1 && std::env::var("ONEIOS_IKERNEL_STORE_DOWNLOAD").as_deref() == Ok("1"), Ordering::Relaxed);
     crate::bsd_fs::revision::init();
     let t = shm::make::<Table>(1);
     g.store(t, Ordering::Relaxed);
@@ -2772,10 +2876,12 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
     let argv = unsafe { script_argv(copy_strings(a[3], &[]), &target) };
     let mut added: [*const c_char; kGuestEnvCap] = [null(); kGuestEnvCap];
     let nadded = guest_env(effective_gpath, &mut added);
-    let insert = service_dylib(effective_gpath);
+    let mut dylib_slots: [&'static [u8]; 2] = [b"", b""];
+    let ndylibs = service_dylibs(effective_gpath, &mut dylib_slots);
+    let inserts = &dylib_slots[..ndylibs];
     // SAFETY: a[4] is guest envp; added[..nadded] are valid C strings.
-    let envp = unsafe { copy_env_strings(a[4], &added[..nadded], insert) };
-    if insert == Some(kUltraIslandDylibPath.to_bytes()) && !g_ultra_island_logged.swap(true, Ordering::Relaxed) {
+    let envp = unsafe { copy_env_strings(a[4], &added[..nadded], inserts) };
+    if inserts == [kUltraIslandDylibPath.to_bytes()] && !g_ultra_island_logged.swap(true, Ordering::Relaxed) {
         // SAFETY: envp is the live array returned by copy_env_strings.
         let model = unsafe { find_env_value(envp, b"ONEIOS_ULTRA_MODEL=") };
         logf!(
@@ -3291,10 +3397,12 @@ pub fn execve(_c: &mut Ctx, a: &[u64]) -> Sys {
     let argv = unsafe { script_argv(copy_strings(a[1], &[]), &target) };
     let mut added: [*const c_char; kGuestEnvCap] = [null(); kGuestEnvCap];
     let nadded = guest_env(effective_gpath, &mut added);
-    let insert = service_dylib(effective_gpath);
+    let mut dylib_slots: [&'static [u8]; 2] = [b"", b""];
+    let ndylibs = service_dylibs(effective_gpath, &mut dylib_slots);
+    let inserts = &dylib_slots[..ndylibs];
     // SAFETY: a[2] is guest envp; added[..nadded] are valid C strings.
-    let envp = unsafe { copy_env_strings(a[2], &added[..nadded], insert) };
-    if insert == Some(kUltraIslandDylibPath.to_bytes()) && !g_ultra_island_logged.swap(true, Ordering::Relaxed) {
+    let envp = unsafe { copy_env_strings(a[2], &added[..nadded], inserts) };
+    if inserts == [kUltraIslandDylibPath.to_bytes()] && !g_ultra_island_logged.swap(true, Ordering::Relaxed) {
         // SAFETY: envp is the live array returned by copy_env_strings.
         let model = unsafe { find_env_value(envp, b"ONEIOS_ULTRA_MODEL=") };
         logf!(
@@ -5170,10 +5278,10 @@ pub(crate) mod tests {
         ] {
             assert!(!mescal_client(other, true));
         }
-        let entry = merge_dyld_insert_entry(b"/a.dylib", MESCAL);
+        let entry = merge_dyld_insert_entry(b"/a.dylib", kMescalDylibPath.to_bytes());
         let value = &entry[kDyldInsertPrefix.len()..entry.len() - 1];
         assert!(value.starts_with(b"/a.dylib:"));
-        assert_eq!(merge_dyld_insert_entry(value, MESCAL), entry);
+        assert_eq!(merge_dyld_insert_entry(value, kMescalDylibPath.to_bytes()), entry);
     }
 
     // set_root changes process-wide state. Keep each fixture that replaces it
@@ -5322,7 +5430,7 @@ pub(crate) mod tests {
         let guest_plain = [c"ONEIOS_ULTRA_MODEL=SM-S928B".as_ptr() as u64, 0];
         let extra = [c"CA_HEARTBEAT_RATE=120".as_ptr(), kCaDisableAptEnv.as_ptr()];
         unsafe {
-            let envp = copy_env_strings(guest_plain.as_ptr() as u64, &extra, Some(kUltraIslandDylibPath.to_bytes()));
+            let envp = copy_env_strings(guest_plain.as_ptr() as u64, &extra, &[kUltraIslandDylibPath.to_bytes()]);
             let mut entries = Vec::new();
             let mut p = envp;
             while !(*p).is_null() {
@@ -5350,7 +5458,7 @@ pub(crate) mod tests {
         let guest_existing =
             [c"DYLD_INSERT_LIBRARIES=/usr/lib/libfoo.dylib".as_ptr() as u64, c"CA_DISABLE_APT=0".as_ptr() as u64, 0];
         unsafe {
-            let envp = copy_env_strings(guest_existing.as_ptr() as u64, &extra, Some(kUltraIslandDylibPath.to_bytes()));
+            let envp = copy_env_strings(guest_existing.as_ptr() as u64, &extra, &[kUltraIslandDylibPath.to_bytes()]);
             let mut entries = Vec::new();
             let mut p = envp;
             while !(*p).is_null() {
@@ -6127,6 +6235,73 @@ pub(crate) mod tests {
         assert_eq!(classify_ui_sched_tier(b"/sbin/launchd"), UiSchedTier::Default);
         assert_eq!(UiSchedTier::Default.nice(), 0);
         assert_eq!(UiSchedTier::Default.uclamp_min(), 0);
+    }
+
+    #[test]
+    fn sapd_compat_classifies_account_store_activation_location_and_fairplay_targets() {
+        let all = CompatAvail {
+            mescal: true,
+            appleid: true,
+            activation: true,
+            location: true,
+            fairplay: true,
+            camera_zoom: false,
+            ultra_island: false,
+        };
+        let mut slots: [&'static [u8]; 2] = [b"", b""];
+
+        // Store + Apple ID daemons get colon-joined Mescal + AppleID shims.
+        for path in [
+            b"/Applications/AppStore.app/AppStore".as_slice(),
+            b"/System/Library/Frameworks/Accounts.framework/Support/accountsd",
+            b"/System/Library/PrivateFrameworks/AppStoreDaemon.framework/Support/appstored",
+            b"/System/Library/PrivateFrameworks/iTunesStore.framework/Support/itunesstored",
+            b"/System/Library/PrivateFrameworks/AppleMediaServices.framework/amsaccountsd",
+        ] {
+            assert_eq!(classify_service_dylibs(path, true, true, all, &mut slots), 2);
+            assert_eq!(slots[0], kMescalDylibPath.to_bytes());
+            assert_eq!(slots[1], kAppleIdDylibPath.to_bytes());
+            assert!(wants_store_download_env(path, true, true, true));
+            assert!(!wants_store_download_env(path, true, true, false));
+        }
+
+        // AuthKit and CoreADI get only liboneios-appleid.dylib and never ONEIOS_STORE_DOWNLOAD=1.
+        for path in [b"/System/Library/PrivateFrameworks/AuthKit.framework/akd".as_slice(), b"/usr/libexec/adid"] {
+            assert_eq!(classify_service_dylibs(path, true, true, all, &mut slots), 1);
+            assert_eq!(slots[0], kAppleIdDylibPath.to_bytes());
+            assert!(!wants_store_download_env(path, true, true, true));
+        }
+
+        // Scoped single-purpose shims.
+        assert_eq!(classify_service_dylibs(b"/usr/libexec/mobileactivationd", true, true, all, &mut slots), 1);
+        assert_eq!(slots[0], kActivationDylibPath.to_bytes());
+        assert_eq!(classify_service_dylibs(b"/usr/libexec/locationd", true, true, all, &mut slots), 1);
+        assert_eq!(slots[0], kLocationDylibPath.to_bytes());
+        assert_eq!(classify_service_dylibs(b"/usr/sbin/fairplayd.H2", true, true, all, &mut slots), 1);
+        assert_eq!(slots[0], kFairPlayDylibPath.to_bytes());
+
+        // compat_on=false keeps catalog-only Mescal and drops Apple ID / activation / location shims.
+        assert_eq!(classify_service_dylibs(b"/Applications/AppStore.app/AppStore", true, false, all, &mut slots), 1);
+        assert_eq!(slots[0], kMescalDylibPath.to_bytes());
+        assert_eq!(classify_service_dylibs(b"/usr/libexec/mobileactivationd", true, false, all, &mut slots), 0);
+
+        // User container binaries with a colliding basename are never matched.
+        assert_eq!(
+            classify_service_dylibs(
+                b"/private/var/containers/Bundle/Application/UUID/Fake.app/AppStore",
+                true,
+                true,
+                all,
+                &mut slots,
+            ),
+            0
+        );
+        assert!(!wants_store_download_env(
+            b"/private/var/containers/Bundle/Application/UUID/Fake.app/AppStore",
+            true,
+            true,
+            true,
+        ));
     }
 
     #[test]

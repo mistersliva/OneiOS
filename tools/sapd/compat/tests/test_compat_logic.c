@@ -50,6 +50,28 @@ static void test_keychain_downgrade_actions(void)
     assert(oneios_appleid_keychain_action_c(0, 1) == kOneiOSKeychainReplaceAkpuWithCku);
     assert(oneios_appleid_keychain_action_c(1, 0) == kOneiOSKeychainStripAccessControlSetCku);
     assert(oneios_appleid_keychain_action_c(1, 1) == kOneiOSKeychainStripAccessControlSetCku);
+
+    assert(oneios_appleid_should_downgrade_sep_random_key_c(1, "1", 1) == 1);
+    assert(oneios_appleid_should_downgrade_sep_random_key_c(1, "0", 1) == 0);
+    assert(oneios_appleid_should_downgrade_sep_random_key_c(1, NULL, 1) == 0);
+    assert(oneios_appleid_should_downgrade_sep_random_key_c(1, "", 1) == 0);
+    assert(oneios_appleid_should_downgrade_sep_random_key_c(0, "1", 1) == 0);
+    assert(oneios_appleid_should_downgrade_sep_random_key_c(1, "1", 0) == 0);
+
+    assert(strcmp(oneios_appleid_anisette_url_c(NULL), "http://127.0.0.1:6969") == 0);
+    assert(strcmp(oneios_appleid_anisette_url_c(""), "http://127.0.0.1:6969") == 0);
+    assert(oneios_appleid_anisette_url_c("0") == NULL);
+    assert(oneios_appleid_anisette_url_c("off") == NULL);
+    assert(oneios_appleid_anisette_url_c("false") == NULL);
+    assert(oneios_appleid_anisette_url_c("ftp://127.0.0.1:6969") == NULL);
+    assert(strcmp(oneios_appleid_anisette_url_c("http://127.0.0.1:7000"), "http://127.0.0.1:7000") == 0);
+    assert(strcmp(oneios_appleid_anisette_url_c("https://ani.example.com"), "https://ani.example.com") == 0);
+
+    assert(oneios_anisette_host_matches_c("gsa.apple.com") == 1);
+    assert(oneios_anisette_host_matches_c("idmsa.apple.com") == 1);
+    assert(oneios_anisette_host_matches_c("apple.com") == 0);
+    assert(oneios_anisette_host_matches_c("evilgsa.apple.com") == 0);
+    assert(oneios_anisette_host_matches_c(NULL) == 0);
 }
 
 static void test_activation_mg_filter(void)
@@ -264,12 +286,52 @@ static void test_type_matching(void)
     assert(oneios_type_matches_c("@", NULL) == 0);
 }
 
+static void test_anisette_client_info_alignment(void)
+{
+    const char *kWinCI = "<PC> <Windows;6.2(0,0);9200> <com.apple.AuthKitWin/1>";
+    const char *kMacCI = "<MacBookPro16,2> <Mac OS X;26.7.1;25G241> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
+
+    /* URL bag and global config fetches always keep native iOS X-MMe-Client-Info. */
+    assert(oneios_anisette_should_align_client_info_c("gsa.apple.com", "/grandslam/GsService2/lookup", kWinCI) == 0);
+    assert(oneios_anisette_should_align_client_info_c("gsa.apple.com", "/grandslam/GsService2/lookup", kMacCI) == 0);
+    assert(oneios_anisette_should_align_client_info_c("gsa.apple.com", "/grandslam/GsService2/fetchGlobalConfigs",
+                                                      kMacCI) == 0);
+
+    /* SRP / auth endpoints align Client-Info; RemoteUI /auth/... skips Windows (HTTP 403) but
+     * aligns Apple macOS AuthKit/1 so SRP masterToken and RemoteUI share one Apple profile. */
+    assert(oneios_anisette_should_align_client_info_c("gsa.apple.com", "/grandslam/GsService2", kWinCI) == 1);
+    assert(oneios_anisette_should_align_client_info_c("gsa.apple.com", "/grandslam/GsService2/fetchAuthMode", kMacCI) ==
+           1);
+    assert(oneios_anisette_should_align_client_info_c("gsa.apple.com", "/auth", kWinCI) == 0);
+    assert(oneios_anisette_should_align_client_info_c("gsa.apple.com", "/auth/verify/trusteddevice", kWinCI) == 0);
+    assert(oneios_anisette_should_align_client_info_c("gsa.apple.com", "/auth", kMacCI) == 1);
+    assert(oneios_anisette_should_align_client_info_c("gsa.apple.com", "/auth/verify/trusteddevice", kMacCI) == 1);
+    assert(oneios_anisette_should_align_client_info_c("idmsa.apple.com", "/IDMSWebAuth/authenticate", kMacCI) == 1);
+    assert(oneios_anisette_should_align_client_info_c("gsa.apple.com", NULL, kMacCI) == 1);
+
+    /* Unrelated or NULL hosts are never rewritten. */
+    assert(oneios_anisette_should_align_client_info_c("buy.itunes.apple.com", "/grandslam/GsService2", kMacCI) == 0);
+    assert(oneios_anisette_should_align_client_info_c(NULL, "/grandslam/GsService2", kMacCI) == 0);
+
+    /* Windows GSA hsc=409 secondary-action fallback key: only when ec=0, secAct=1, fido=0,
+     * hasMaster=1, and Status.au is omitted. Never overrides an existing key or error response. */
+    assert(strcmp(oneios_ak_fallback_secondary_action_key_c(0, 1, 0, 1, NULL), "secondaryAuth") == 0);
+    assert(strcmp(oneios_ak_fallback_secondary_action_key_c(0, 1, 0, 1, ""), "secondaryAuth") == 0);
+    assert(strcmp(oneios_ak_fallback_secondary_action_key_c(0, 1, 0, 1, "trustedDeviceSecondaryAuth"),
+                  "trustedDeviceSecondaryAuth") == 0);
+    assert(oneios_ak_fallback_secondary_action_key_c(-22410, 1, 0, 1, NULL) == NULL);
+    assert(oneios_ak_fallback_secondary_action_key_c(0, 0, 0, 1, NULL) == NULL);
+    assert(oneios_ak_fallback_secondary_action_key_c(0, 1, 1, 1, NULL) == NULL);
+    assert(oneios_ak_fallback_secondary_action_key_c(0, 1, 0, 0, NULL) == NULL);
+}
+
 int main(void)
 {
     test_appleid_roles();
     test_fairplay_agent_guard();
     test_keychain_downgrade_actions();
     test_type_matching();
+    test_anisette_client_info_alignment();
     test_activation_mg_filter();
     test_location_target();
     test_store_host_and_headers();

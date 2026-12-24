@@ -1,6 +1,9 @@
 //! Prepare the two read-only mounts used by one native iPhone session.
 //! The image set, the live launchd cache and its original backup are inputs only.
-use super::{kit, MESCAL_DYLIB, SAPD_ASSETS_DIR, SAPD_DAEMON};
+use super::{
+    kit, ACTIVATION_ADDON_PATH, ACTIVATION_DYLIB, APPLEID_ADDON_PATH, APPLEID_DYLIB, FAIRPLAY_ADDON_PATH,
+    FAIRPLAY_DYLIB, LOCATION_ADDON_PATH, LOCATION_DYLIB, MESCAL_DYLIB, SAPD_ASSETS_DIR, SAPD_DAEMON,
+};
 use anyhow::{ensure, Context, Result};
 use oneios_common::{json, sha256_hex};
 use oneios_ios::addon;
@@ -22,6 +25,14 @@ const OVERLAY: &str = "overlay/userland/sapd";
 const CACHE: &str = "System/Library/xpc/launchd.plist";
 const TRUST: &str = "overlay/userland/owner-trust.json";
 const BIN_LIMIT: u64 = 16 << 20;
+const ONEIOS_IPA_BIN: &str = "bin/oneios-ipa";
+const OPTIONAL_COMPAT: [(&str, &str); 5] = [
+    (APPLEID_DYLIB, APPLEID_ADDON_PATH),
+    (ACTIVATION_DYLIB, ACTIVATION_ADDON_PATH),
+    (LOCATION_DYLIB, LOCATION_ADDON_PATH),
+    (FAIRPLAY_DYLIB, FAIRPLAY_ADDON_PATH),
+    (ONEIOS_IPA_BIN, "oneios/sapd/bin/oneios-ipa"),
+];
 
 fn read(path: &Path, limit: u64) -> Result<Vec<u8>> {
     let meta = path.symlink_metadata().with_context(|| path.display().to_string())?;
@@ -95,7 +106,7 @@ fn read_under(base: &Path, rel: &str, limit: u64) -> Result<Vec<u8>> {
 }
 
 fn verify_binary(rel: &str, data: &[u8], trust: Option<&json::Value>) -> Result<()> {
-    let kind: u32 = if rel == SAPD_DAEMON { 2 } else { 6 };
+    let kind: u32 = if rel == SAPD_DAEMON || rel == ONEIOS_IPA_BIN { 2 } else { 6 };
     let slices = macho::describe(data).map_err(anyhow::Error::msg)?;
     ensure!(data.get(12..16) == Some(&kind.to_le_bytes()) && slices.len() == 1, "wrong Mach-O type for {rel}");
     let slice = &slices[0];
@@ -114,12 +125,28 @@ fn verify_binary(rel: &str, data: &[u8], trust: Option<&json::Value>) -> Result<
 }
 
 // Only fixed names reach disk. Do not expand Metal, camera, auth or other service records.
+#[cfg(test)]
 fn prepare(
     image: &Path,
     root: &Path,
     out: &Path,
     kit_dir: Option<&Path>,
     assets: &[kit::Asset],
+) -> Result<&'static str> {
+    prepare_with_compat(image, root, out, kit_dir, assets, false)
+}
+
+fn is_optional_compat_addon_entry(name: &str) -> bool {
+    OPTIONAL_COMPAT.iter().any(|(rel, addon_rel)| name == *addon_rel || name == format!("oneios/sapd/{rel}"))
+}
+
+fn prepare_with_compat(
+    image: &Path,
+    root: &Path,
+    out: &Path,
+    kit_dir: Option<&Path>,
+    assets: &[kit::Asset],
+    compat: bool,
 ) -> Result<&'static str> {
     let mut wanted = BTreeMap::from([(SAPD_DAEMON.to_owned(), BIN_LIMIT), (MESCAL_DYLIB.to_owned(), BIN_LIMIT)]);
     for asset in assets {
@@ -132,6 +159,7 @@ fn prepare(
         for (name, _, data) in addon::read_selected(&blob, |name, size| {
             let limit = match name {
                 CONF | MARKER => 4096,
+                _ if compat && is_optional_compat_addon_entry(name) => BIN_LIMIT,
                 _ => match name.strip_prefix("oneios/sapd/").and_then(|key| wanted.get(key)) {
                     Some(limit) => *limit,
                     None => return Ok(false),
@@ -168,6 +196,15 @@ fn prepare(
             }
             payload.insert(rel, data);
         }
+        if compat {
+            for (rel, _) in OPTIONAL_COMPAT {
+                if dir.join(rel).try_exists()? {
+                    let data = read_under(dir, rel, BIN_LIMIT)?;
+                    verify_binary(rel, &data, None)?;
+                    payload.insert(rel.to_owned(), data);
+                }
+            }
+        }
         "ready (staged kit)"
     } else {
         let manifest = json::load(image.join("manifest.json"))?;
@@ -200,6 +237,24 @@ fn prepare(
             }
             payload.insert(rel, data);
         }
+        if compat {
+            for (rel, addon_rel) in OPTIONAL_COMPAT {
+                let sapd_rel = format!("oneios/sapd/{rel}");
+                let opt_data = if sidecar {
+                    files.remove(addon_rel).or_else(|| files.remove(&sapd_rel))
+                } else if overlay.join(&sapd_rel).try_exists()? {
+                    let data = read(&overlay.join(&sapd_rel), BIN_LIMIT)?;
+                    listed(&manifest, &format!("{OVERLAY}/{sapd_rel}"), &data)?;
+                    Some(data)
+                } else {
+                    None
+                };
+                if let Some(data) = opt_data {
+                    verify_binary(rel, &data, trust.as_ref())?;
+                    payload.insert(rel.to_owned(), data);
+                }
+            }
+        }
         if sidecar {
             "ready (image add-on)"
         } else {
@@ -207,8 +262,16 @@ fn prepare(
         }
     };
     // The caller mounts only after a successful ready response. Never activate a previous session on error.
+    for (rel, _) in OPTIONAL_COMPAT {
+        if !payload.contains_key(rel) {
+            let stale = out.join(format!("payload/{rel}"));
+            if stale.try_exists()? {
+                fs::remove_file(stale)?;
+            }
+        }
+    }
     for (rel, data) in payload {
-        let mode = if rel == SAPD_DAEMON || rel == MESCAL_DYLIB { 0o755 } else { 0o644 };
+        let mode = if rel == SAPD_DAEMON || rel == ONEIOS_IPA_BIN || rel.starts_with("lib/") { 0o755 } else { 0o644 };
         install(out, &format!("payload/{rel}"), &data, mode)?;
     }
     install(out, "launchd.plist", &cache, 0o644)?;
@@ -244,9 +307,14 @@ fn install(out: &Path, rel: &str, data: &[u8], mode: u32) -> Result<()> {
 }
 
 pub fn main(args: &[String]) -> i32 {
-    let (mut image, mut root, mut out, mut kit_dir) = (None, None, None, None);
+    let (mut image, mut root, mut out, mut kit_dir, mut compat) = (None, None, None, None, false);
     let mut i = 0;
     while i < args.len() {
+        if args[i] == "--compat" {
+            compat = true;
+            i += 1;
+            continue;
+        }
         let Some(value) = args.get(i + 1) else { return usage() };
         match args[i].as_str() {
             "--image" => image = Some(Path::new(value)),
@@ -258,7 +326,7 @@ pub fn main(args: &[String]) -> i32 {
         i += 2;
     }
     let (Some(image), Some(root), Some(out)) = (image, root, out) else { return usage() };
-    match prepare(image, root, out, kit_dir, &kit::ASSETS) {
+    match prepare_with_compat(image, root, out, kit_dir, &kit::ASSETS, compat) {
         Ok(state) => {
             println!("sapd-native: {state}");
             0
@@ -271,7 +339,9 @@ pub fn main(args: &[String]) -> i32 {
 }
 
 fn usage() -> i32 {
-    eprintln!("usage: oneios-tool sapd native --image IMAGE --root IKERNEL_ROOT --out SCRATCH_DIR [--kit KIT_DIR]");
+    eprintln!(
+        "usage: oneios-tool sapd native --image IMAGE --root IKERNEL_ROOT --out SCRATCH_DIR [--kit KIT_DIR] [--compat]"
+    );
     2
 }
 
@@ -445,6 +515,50 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("SHA-256"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn compat_flag_stages_verified_shims_from_kit_and_cleans_stale_shims_when_disabled() {
+        let (dir, files) = fixture("compat-kit");
+        fs::remove_dir_all(dir.join("overlay/userland/sapd")).unwrap();
+        let kit_dir = dir.join("sapd-kit");
+        fs::create_dir_all(kit_dir.join("lib")).unwrap();
+        fs::create_dir_all(kit_dir.join("bin")).unwrap();
+        fs::create_dir_all(kit_dir.join(SAPD_ASSETS_DIR)).unwrap();
+        fs::write(kit_dir.join(SAPD_DAEMON), &files[2].2).unwrap();
+        fs::write(kit_dir.join(MESCAL_DYLIB), &files[3].2).unwrap();
+        fs::write(kit_dir.join(APPLEID_DYLIB), &files[3].2).unwrap();
+        fs::write(kit_dir.join(ACTIVATION_DYLIB), &files[3].2).unwrap();
+        fs::write(kit_dir.join(LOCATION_DYLIB), &files[3].2).unwrap();
+        fs::write(kit_dir.join(FAIRPLAY_DYLIB), &files[3].2).unwrap();
+        fs::write(kit_dir.join(ONEIOS_IPA_BIN), &files[2].2).unwrap();
+        fs::write(kit_dir.join(SAPD_ASSETS_DIR).join("sample"), &files[4].2).unwrap();
+
+        let out = dir.join("out");
+        assert_eq!(
+            prepare_with_compat(&dir, &dir, &out, Some(&kit_dir), &[ASSET], true).unwrap(),
+            "ready (staged kit)"
+        );
+        assert!(out.join("payload/lib/liboneios-appleid.dylib").is_file());
+        assert!(out.join("payload/lib/liboneios-activation.dylib").is_file());
+        assert!(out.join("payload/lib/liboneios-location.dylib").is_file());
+        assert!(out.join("payload/lib/liboneios-fairplay.dylib").is_file());
+        assert!(out.join("payload/bin/oneios-ipa").is_file());
+
+        // Disabling compat removes previously staged optional shims from scratch payload.
+        assert_eq!(
+            prepare_with_compat(&dir, &dir, &out, Some(&kit_dir), &[ASSET], false).unwrap(),
+            "ready (staged kit)"
+        );
+        assert!(out.join("payload/lib/libhakios-mescal.dylib").is_file());
+        assert!(!out.join("payload/lib/liboneios-appleid.dylib").exists());
+        assert!(!out.join("payload/lib/liboneios-activation.dylib").exists());
+        assert!(!out.join("payload/bin/oneios-ipa").exists());
+
+        // Corrupt compat dylib is rejected when compat=true.
+        fs::write(kit_dir.join(APPLEID_DYLIB), b"not-a-macho").unwrap();
+        assert!(prepare_with_compat(&dir, &dir, &dir.join("out-bad-compat"), Some(&kit_dir), &[ASSET], true).is_err());
         fs::remove_dir_all(dir).unwrap();
     }
 }

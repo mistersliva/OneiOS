@@ -65,7 +65,14 @@ fn main() {
 
 fn serve() {
     let home = home_override();
-    let service = Service::new(Config::oneios(), home);
+    let mut cfg = Config::oneios();
+    if let Ok(url) = std::env::var("SAPD_SETUP_URL") {
+        let trimmed = url.trim();
+        if !trimmed.is_empty() {
+            cfg.setup_url = trimmed.to_string();
+        }
+    }
+    let service = Service::new(cfg, home);
     if let Err(e) = service.serve() {
         eprintln!("sapd: {e:#}");
         std::process::exit(1);

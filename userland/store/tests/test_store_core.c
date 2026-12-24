@@ -7,6 +7,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "../oneios_codesign_core.h"
+#include "../oneios_mzauth_core.h"
 
 #include <assert.h>
 #include <fcntl.h>
@@ -829,6 +830,54 @@ static void test_trustcache_v2_and_trustfile(const char *tmp_dir) {
     printf("PASS: test_trustcache_v2_and_trustfile\n");
 }
 
+static void test_mzauth_core(void) {
+    assert(oneios_mzauth_validate_2fa_code_c("123456") == 1);
+    assert(oneios_mzauth_validate_2fa_code_c("000000") == 1);
+    assert(oneios_mzauth_validate_2fa_code_c("12345") == 0);
+    assert(oneios_mzauth_validate_2fa_code_c("1234567") == 0);
+    assert(oneios_mzauth_validate_2fa_code_c("12345a") == 0);
+    assert(oneios_mzauth_validate_2fa_code_c(NULL) == 0);
+
+    assert(oneios_mzauth_validate_guid_c("AABBCCDDEEFF") == 1);
+    assert(oneios_mzauth_validate_guid_c("0123456789ab") == 1);
+    assert(oneios_mzauth_validate_guid_c("short") == 0);
+    assert(oneios_mzauth_validate_guid_c("AABBCCDDEEFG") == 0);
+    assert(oneios_mzauth_validate_guid_c(NULL) == 0);
+
+    assert(oneios_mzauth_is_amd_provisioning_action_c("AMD-Action:authenticate:SP") == 1);
+    assert(oneios_mzauth_is_amd_provisioning_action_c("AMD-Action:authenticate:RP") == 1);
+    assert(oneios_mzauth_is_amd_provisioning_action_c("MZFinance.BadLogin.Configurator_message") == 0);
+    assert(oneios_mzauth_is_amd_provisioning_action_c(NULL) == 0);
+
+    assert(oneios_mzauth_is_2fa_challenge_c("MZFinance.BadLogin.Configurator_message", NULL) == 1);
+    assert(oneios_mzauth_is_2fa_challenge_c("Configurator_2fa", "-5000") == 1);
+    assert(oneios_mzauth_is_2fa_challenge_c("Bad password", "-5000") == 0);
+    assert(oneios_mzauth_is_2fa_challenge_c(NULL, NULL) == 0);
+
+    char sf[64];
+    assert(oneios_mzauth_normalize_storefront_c("143441-1,32", sf, sizeof(sf)) == 1);
+    assert(strcmp(sf, "143441-1,29") == 0);
+    assert(oneios_mzauth_normalize_storefront_c("143441-1,29", sf, sizeof(sf)) == 1);
+    assert(strcmp(sf, "143441-1,29") == 0);
+
+    char pod[16];
+    assert(oneios_mzauth_extract_pod_from_host_c("p42-buy.itunes.apple.com", pod, sizeof(pod)) == 1);
+    assert(strcmp(pod, "p42") == 0);
+    assert(oneios_mzauth_extract_pod_from_host_c("buy.itunes.apple.com", pod, sizeof(pod)) == 1);
+    assert(strcmp(pod, "p25") == 0);
+
+    char out[64];
+    assert(oneios_mzauth_format_password_c("secret", NULL, out, sizeof(out)) == 1);
+    assert(strcmp(out, "secret") == 0);
+    assert(oneios_mzauth_format_password_c("secret", "654321", out, sizeof(out)) == 1);
+    assert(strcmp(out, "secret654321") == 0);
+    assert(oneios_mzauth_format_password_c("secret", "bad", out, sizeof(out)) == 0);
+    oneios_mzauth_secure_zero_c(out, sizeof(out));
+    assert(out[0] == '\0');
+
+    printf("PASS: test_mzauth_core\n");
+}
+
 int main(void) {
     char tmp_tmpl[] = "/tmp/oneios-store-test-XXXXXX";
     char *tmp_dir = mkdtemp(tmp_tmpl);
@@ -840,6 +889,7 @@ int main(void) {
     test_adhoc_sign_unsigned_dylib_and_refuses_encrypted(tmp_dir);
     test_adhoc_sign_fat32(tmp_dir);
     test_trustcache_v2_and_trustfile(tmp_dir);
+    test_mzauth_core();
 
     // Clean up test directory
     char cmd[512];

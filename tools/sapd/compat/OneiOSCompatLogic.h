@@ -221,6 +221,83 @@ static inline int oneios_store_should_auto_download_stdq_c(int is_iap, int statu
     return pricing_parameters == NULL || pricing_parameters[0] == '\0' || strcmp(pricing_parameters, "STDQ") == 0;
 }
 
+/* Opt-in software fallback for SecKeyCreateRandomKey when a passcode-free guest has no SEP
+ * reference-key backend: enabled strictly when ONEIOS_APPLEID_SOFT_SEP_KEY=1 is set in a
+ * process carrying kOneiOSAppleIDRoleKeychain (akd / adid / accountsd). */
+static inline int oneios_appleid_should_downgrade_sep_random_key_c(int has_keychain_role, const char *env_val,
+                                                                   int is_sep_token)
+{
+    if (!has_keychain_role || !is_sep_token || env_val == NULL)
+        return 0;
+    return strcmp(env_val, "1") == 0;
+}
+
+/* Resolve external Anisette v3 endpoint URL for akd (AKNativeAnisetteService fallback when local
+ * CoreADI fails with -43004). Returns NULL when explicitly disabled ("0"/"off"), the env value
+ * when set to an http(s):// URL, or the default loopback "http://127.0.0.1:6969" when unset. */
+static inline const char *oneios_appleid_anisette_url_c(const char *env_val)
+{
+    if (env_val == NULL || env_val[0] == '\0')
+        return "http://127.0.0.1:6969";
+    if (!strcmp(env_val, "0") || !strcmp(env_val, "off") || !strcmp(env_val, "false"))
+        return NULL;
+    if (strncmp(env_val, "http://", 7) == 0 || strncmp(env_val, "https://", 8) == 0)
+        return env_val;
+    return NULL;
+}
+
+/* Hosts in akd whose HTTP headers and GSA plist Request.cpd must stay 100% consistent with the
+ * external Anisette provider (otherwise Apple's GSA/IDMS servers reject mixed-platform headers
+ * with error -22410). */
+static inline int oneios_anisette_host_matches_c(const char *host)
+{
+    if (!host || host[0] == '\0')
+        return 0;
+    return strcmp(host, "gsa.apple.com") == 0 || strcmp(host, "idmsa.apple.com") == 0 ||
+           strcmp(host, "gsa-static.apple.com") == 0;
+}
+
+/* Returns 1 when an auth request to an Anisette-checked host should also align X-MMe-Client-Info
+ * and User-Agent with the external Anisette provider. Excludes:
+ *   - URL bag and global config fetches (/grandslam/GsService2/lookup, /fetchGlobalConfigs) so akd
+ *     keeps the full 185-key iOS URL bag;
+ *   - RemoteUI 2FA endpoints (/auth, /auth/...) ONLY when the provider is a Windows profile
+ *     (which triggers HTTP 403 on RemoteUI); for Apple macOS/iOS providers (com.apple.AuthKit/1),
+ *     RemoteUI keeps full Client-Info alignment so SRP masterToken and RemoteUI share one profile. */
+static inline int oneios_anisette_should_align_client_info_c(const char *host, const char *path,
+                                                             const char *provider_client_info)
+{
+    if (!oneios_anisette_host_matches_c(host))
+        return 0;
+    if (path && (strcmp(path, "/grandslam/GsService2/lookup") == 0 ||
+                 strcmp(path, "/grandslam/GsService2/fetchGlobalConfigs") == 0))
+        return 0;
+    if (path && (strcmp(path, "/auth") == 0 || strncmp(path, "/auth/", 6) == 0)) {
+        if (provider_client_info && strstr(provider_client_info, "Windows") != NULL)
+            return 0;
+    }
+    return 1;
+}
+
+/* Windows iTunes GSA SRP responses for HSA2 accounts return hsc=409 (isSecondaryActionRequired=1),
+ * ec=0, and a valid masterToken, but omit Status.au (secondaryActionURLKey=nil).
+ * iOS 27 akd requires an explicit bag key for _beginServerDrivenSecondaryActionWithURLKey: and
+ * otherwise aborts with AKAuthenticationError -7005 ("Secondary action server URL is missing").
+ * Use "secondaryAuth" (https://gsa.apple.com/auth, Apple's RemoteUI 2FA flow) rather than
+ * "trustedDeviceSecondaryAuth" (/auth/verify/trusteddevice, which expects a pre-collected code).
+ * This does not bypass 2FA or spoof success: it directs akd to Apple's real RemoteUI 2FA flow. */
+static inline const char *oneios_ak_fallback_secondary_action_key_c(long long error_code,
+                                                                    int is_secondary_action_required,
+                                                                    int is_fido_auth_required, int has_master_token,
+                                                                    const char *existing_key)
+{
+    if (existing_key && existing_key[0] != '\0')
+        return existing_key;
+    if (error_code == 0 && is_secondary_action_required && !is_fido_auth_required && has_master_token)
+        return "secondaryAuth";
+    return NULL;
+}
+
 /* --- Objective-C method type encodings: "is this the ABI the hook was written for?" --- */
 
 /* BOOL: `B` (the modern bool) or `c` (char, what older frameworks declare). */

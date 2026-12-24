@@ -74,6 +74,9 @@ fn prepare(config: &Config) -> io::Result<Option<Session>> {
     if let Some(kit) = &kit {
         cmd.arg("--kit").arg(kit);
     }
+    if !crate::config::boot_arg_is_zero(&config.boot_args, "oneios-appleid-compat") {
+        cmd.arg("--compat");
+    }
     let result = cmd.output()?;
     if !result.status.success() {
         return Err(io::Error::other(format!("{} {}", result.status, String::from_utf8_lossy(&result.stderr).trim())));
@@ -93,6 +96,10 @@ fn prepare(config: &Config) -> io::Result<Option<Session>> {
     session.bind(&out.join("launchd.plist"), &cache)?;
     logi!("ikernel: sapd: {}: org.oneios.sapd and Mescal client mounted read-only", reply.trim());
     Ok(Some(session))
+}
+
+pub(super) fn activation_shim_staged(config: &Config) -> bool {
+    Path::new(&config.ikernel.scratch).join("native-sapd/payload/lib/liboneios-activation.dylib").is_file()
 }
 
 fn mountpoint(root: &Path) -> io::Result<PathBuf> {

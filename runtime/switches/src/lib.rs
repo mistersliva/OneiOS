@@ -1013,9 +1013,21 @@ pub const SWITCHES: &[Switch] = &[
             arg("oneios-appleid-compat", BOOL, "1", Some("0")),
             "iOS",
             "Apple ID & activation shims",
-            "1: inject liboneios-appleid, liboneios-activation, and liboneios-location via hosted 0124 for \
-             akd/accountsd/store daemons, mobileactivationd, and locationd (default, gated on each dylib existing). \
-             0: off.",
+            "1: inject liboneios-appleid, liboneios-activation, and liboneios-location via hosted 0124 or native \
+             iKernel SAPD staging for akd/adid/accountsd/store daemons, mobileactivationd, and locationd (default, \
+             gated on each dylib existing). 0: off.",
+        )
+    },
+    Switch {
+        phone: Phone::NotBooted,
+        line: false,
+        ..text(
+            arg("oneios-store-download", BOOL, "0", None),
+            "iOS",
+            "App Store free/redownload path",
+            "1: set ONEIOS_STORE_DOWNLOAD=1 in accountsd, appstored, itunesstored, amsaccountsd, and AppStore on \
+             native iKernel so free claims (STDQ) and owned re-downloads (STDRDL) use volumeStoreDownloadProduct when \
+             SAPD and Apple ID shims are staged. 0: off.",
         )
     },
 ];
@@ -1534,6 +1546,12 @@ mod tests {
         assert!(!compat.line);
         assert!(check(&compat.rule(), "0").is_ok() && check(&compat.rule(), "1").is_ok());
         assert!(check(&compat.rule(), "yes").is_err() && check(&compat.rule(), "2").is_err());
+        let dl = switch("oneios-store-download").unwrap();
+        assert_eq!(dl.place, Place::BootArg);
+        assert_eq!(dl.default, "0");
+        assert!(!dl.line);
+        assert!(check(&dl.rule(), "0").is_ok() && check(&dl.rule(), "1").is_ok());
+        assert!(check(&dl.rule(), "yes").is_err() && check(&dl.rule(), "2").is_err());
     }
 
     #[test]

@@ -7,6 +7,7 @@
 #include "oneios_adhocsign.h"
 #include "oneios_codesign_core.h"
 #include "oneios_ipainstall.h"
+#include "oneios_mzauth.h"
 
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -1304,13 +1305,19 @@ static void handle_http_client(int cfd) {
     free(buf);
 }
 
-static int cmd_watch(uint16_t port) {
+static int cmd_watch(const char *bind_ip, uint16_t port) {
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = on_stop_signal;
     sigaction(SIGTERM, &sa, NULL);
     sigaction(SIGINT, &sa, NULL);
     signal(SIGPIPE, SIG_IGN);
+
+    struct in_addr bind_addr;
+    if (!bind_ip || inet_pton(AF_INET, bind_ip, &bind_addr) != 1) {
+        log_msg("oneios-ipa: invalid IPv4 bind address: %s", bind_ip ? bind_ip : "(null)");
+        return 2;
+    }
 
     // Immediately reload persisted trust hashes at boot so installed apps launch right away.
     size_t loaded = 0;
@@ -1328,7 +1335,7 @@ static int cmd_watch(uint16_t port) {
         log_msg("oneios-ipa: failed to start kqueue watcher thread: %s", strerror(errno));
     }
 
-    // Bind TCP HTTP server on 0.0.0.0:port.
+    // Bind TCP HTTP server on bind_ip:port (127.0.0.1 by default).
     int sfd = socket(AF_INET, SOCK_STREAM, 0);
     if (sfd < 0) {
         log_msg("oneios-ipa: socket() failed: %s", strerror(errno));
@@ -1344,11 +1351,11 @@ static int cmd_watch(uint16_t port) {
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_addr = bind_addr;
     addr.sin_port = htons(port);
 
     if (bind(sfd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
-        log_msg("oneios-ipa: bind(0.0.0.0:%u) failed: %s", (unsigned)port, strerror(errno));
+        log_msg("oneios-ipa: bind(%s:%u) failed: %s", bind_ip, (unsigned)port, strerror(errno));
         close(sfd);
         g_stop = 1;
         if (have_thread) {
@@ -1366,7 +1373,7 @@ static int cmd_watch(uint16_t port) {
         return 1;
     }
 
-    log_msg("oneios-ipa: watching %s and listening on 0.0.0.0:%u", BUNDLE_APPS_DIR, (unsigned)port);
+    log_msg("oneios-ipa: watching %s and listening on %s:%u", BUNDLE_APPS_DIR, bind_ip, (unsigned)port);
 
     while (!g_stop) {
         struct sockaddr_in peer;
@@ -1405,7 +1412,11 @@ static void usage(void) {
             "  oneios-ipa sign-bundle <path/to/App.app> [--strip-encrypted-plugins]\n"
             "  oneios-ipa uninstall <bundleId>\n"
             "  oneios-ipa list\n"
-            "  oneios-ipa watch [--port 8098]\n");
+            "  oneios-ipa watch [--bind 127.0.0.1] [--port 8098]\n"
+            "  oneios-ipa auth-login --email <apple_id> [--code <6digits>] [--sapd <url>] [--guid <12hex>]\n"
+            "  oneios-ipa auth-status [--sapd <url>]\n"
+            "  oneios-ipa auth-logout\n"
+            "  oneios-ipa store-download --adam-id <id> [--ext-vrs-id <ver>] [--out <path.ipa>] [--install] [--strip-encrypted-plugins] [--sapd <url>]\n");
 }
 
 int main(int argc, char **argv) {
@@ -1503,9 +1514,12 @@ int main(int argc, char **argv) {
     }
 
     if (strcmp(cmd, "watch") == 0) {
+        const char *bind_ip = "127.0.0.1";
         uint16_t port = 8098U;
         for (int i = 2; i < argc; i++) {
-            if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) {
+            if (strcmp(argv[i], "--bind") == 0 && i + 1 < argc) {
+                bind_ip = argv[++i];
+            } else if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) {
                 long p = strtol(argv[++i], NULL, 10);
                 if (p <= 0 || p > 65535) {
                     fprintf(stderr, "oneios-ipa: invalid port: %s\n", argv[i]);
@@ -1517,7 +1531,95 @@ int main(int argc, char **argv) {
                 return 2;
             }
         }
-        return cmd_watch(port);
+        return cmd_watch(bind_ip, port);
+    }
+
+    if (strcmp(cmd, "auth-login") == 0) {
+        const char *email = NULL;
+        const char *code = NULL;
+        const char *sapd_url = getenv("ONEIOS_SAPD_URL");
+        const char *guid = NULL;
+        for (int i = 2; i < argc; i++) {
+            if (strcmp(argv[i], "--email") == 0 && i + 1 < argc) {
+                email = argv[++i];
+            } else if (strcmp(argv[i], "--code") == 0 && i + 1 < argc) {
+                code = argv[++i];
+            } else if (strcmp(argv[i], "--sapd") == 0 && i + 1 < argc) {
+                sapd_url = argv[++i];
+            } else if (strcmp(argv[i], "--guid") == 0 && i + 1 < argc) {
+                guid = argv[++i];
+            } else {
+                fprintf(stderr, "oneios-ipa auth-login: unknown option: %s\n", argv[i]);
+                return 2;
+            }
+        }
+        return oneios_mzauth_login(email, code, sapd_url, guid);
+    }
+
+    if (strcmp(cmd, "auth-status") == 0) {
+        const char *sapd_url = getenv("ONEIOS_SAPD_URL");
+        for (int i = 2; i < argc; i++) {
+            if (strcmp(argv[i], "--sapd") == 0 && i + 1 < argc) {
+                sapd_url = argv[++i];
+            } else {
+                fprintf(stderr, "oneios-ipa auth-status: unknown option: %s\n", argv[i]);
+                return 2;
+            }
+        }
+        return oneios_mzauth_status(sapd_url);
+    }
+
+    if (strcmp(cmd, "auth-logout") == 0) {
+        return oneios_mzauth_logout();
+    }
+
+    if (strcmp(cmd, "store-download") == 0) {
+        const char *adam_id = NULL;
+        const char *ext_vrs_id = NULL;
+        const char *out_path = NULL;
+        const char *sapd_url = getenv("ONEIOS_SAPD_URL");
+        int do_install = 0;
+        int strip_plugins = 0;
+        for (int i = 2; i < argc; i++) {
+            if (strcmp(argv[i], "--adam-id") == 0 && i + 1 < argc) {
+                adam_id = argv[++i];
+            } else if (strcmp(argv[i], "--ext-vrs-id") == 0 && i + 1 < argc) {
+                ext_vrs_id = argv[++i];
+            } else if (strcmp(argv[i], "--out") == 0 && i + 1 < argc) {
+                out_path = argv[++i];
+            } else if (strcmp(argv[i], "--sapd") == 0 && i + 1 < argc) {
+                sapd_url = argv[++i];
+            } else if (strcmp(argv[i], "--install") == 0) {
+                do_install = 1;
+            } else if (strcmp(argv[i], "--strip-encrypted-plugins") == 0) {
+                strip_plugins = 1;
+            } else {
+                fprintf(stderr, "oneios-ipa store-download: unknown option: %s\n", argv[i]);
+                return 2;
+            }
+        }
+        if (!adam_id) {
+            fprintf(stderr, "oneios-ipa store-download: --adam-id is required\n");
+            return 2;
+        }
+        char default_path[256];
+        if (!out_path) {
+            snprintf(default_path, sizeof(default_path), "/private/var/tmp/oneios-store-%s.ipa", adam_id);
+            out_path = default_path;
+        }
+        if (oneios_mzauth_download(adam_id, ext_vrs_id, sapd_url, out_path, err, sizeof(err)) != 0) {
+            fprintf(stderr, "oneios-ipa store-download failed: %s\n", err);
+            return 1;
+        }
+        if (do_install) {
+            size_t signed_count = 0;
+            if (install_ipa_pipeline(out_path, strip_plugins, &signed_count, err, sizeof(err)) != 0) {
+                fprintf(stderr, "oneios-ipa store-download: install failed: %s\n", err);
+                return 1;
+            }
+            printf("installed %s (%zu Mach-O(s) signed)\n", out_path, signed_count);
+        }
+        return 0;
     }
 
     usage();

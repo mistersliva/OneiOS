@@ -29,10 +29,14 @@ mkdir -p "$OUT_DIR"
     "$SCRIPT_DIR/oneios_codesign_core.c" \
     "$SCRIPT_DIR/oneios_adhocsign.m" \
     "$SCRIPT_DIR/oneios_ipainstall.m" \
+    "$SCRIPT_DIR/oneios_mzauth.m" \
     "$SCRIPT_DIR/oneios_ipa.m" \
     -framework Foundation \
     -lz \
     -o "$OUT_BIN"
+
+unset IOS_CLANG
+IOS_DIR="$REPO_ROOT/scripts/ios" . "$REPO_ROOT/scripts/ios/env.sh"
 
 if command -v oneios-tool >/dev/null 2>&1; then
     oneios-tool ios sign --identifier com.oneios.ipa --entitlements "$ENT" "$OUT_BIN"

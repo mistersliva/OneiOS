@@ -15,6 +15,7 @@ use crate::shm;
 mod acm;
 mod awdl;
 mod car_touch;
+mod fairplay;
 mod pointer;
 mod time_sync;
 
@@ -232,6 +233,7 @@ pub fn init() {
         *g_latest_compass.get() = shm::make::<LatestCompassMotion>(1);
     }
     g_io_stats.store(shm::make::<IoStats>(1), Ordering::Release);
+    fairplay::init_shm();
     crate::bsd_fs::storage::init();
     prepare_registry();
 }
@@ -279,6 +281,83 @@ struct PlatformIdentity {
 }
 
 static g_platform_identity: Global<Option<PlatformIdentity>> = Global::new(None);
+
+// 24A446/24B156 iPhone18,2 (V54) 20-byte /product product-id (libMobileGestalt MGIsDeviceOfType).
+const IOS27_V54_PRODUCT_ID: [u8; 20] = [
+    0x19, 0x8f, 0x22, 0x78, 0x00, 0x20, 0xde, 0x24, 0xb0, 0x92, 0xbe, 0xad, 0x66, 0x16, 0xe6, 0xf8, 0x80, 0x85, 0xe3,
+    0x3c,
+];
+
+fn trim_nul(bytes: &[u8]) -> &[u8] {
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    &bytes[..end]
+}
+
+fn is_v54_phone_tree(nodes: &[Node], dt_root: c_int) -> bool {
+    if dt_root >= 0 && (dt_root as usize) < nodes.len() {
+        let dt = &nodes[dt_root as usize];
+        if let Some(m) = dt.props.get(b"model") {
+            let s = trim_nul(&m.s);
+            if !s.is_empty() {
+                return s == b"iPhone18,2";
+            }
+        }
+        if let Some(t) = dt.props.get(b"target-type") {
+            let s = trim_nul(&t.s);
+            if !s.is_empty() {
+                return s == b"V54";
+            }
+        }
+    }
+    identity::get().machine().to_bytes() == b"iPhone18,2" || identity::get().target_type().to_bytes() == b"V54"
+}
+
+fn heal_platform_tree_for_store(nodes: &mut [Node], dt_root: c_int, prod_fuses: bool) {
+    let is_v54 = is_v54_phone_tree(nodes, dt_root);
+    if dt_root >= 0 && (dt_root as usize) < nodes.len() {
+        let dt = &mut nodes[dt_root as usize];
+        if is_v54 {
+            if dt.props.get(b"region-info").is_none() {
+                set_prop(&mut dt.props, b"region-info", vbytes(b"LL/A\0"));
+            }
+            if dt.props.get(b"regulatory-model-number").is_none() {
+                set_prop(&mut dt.props, b"regulatory-model-number", vbytes(b"A3257\0"));
+            }
+            if dt.props.get(b"model-number").is_none() {
+                set_prop(&mut dt.props, b"model-number", vbytes(b"MYW33\0"));
+            }
+        }
+    }
+    let one = vbytes(&1u32.to_le_bytes());
+    for n in nodes.iter_mut() {
+        if (n.planes & 2) == 0 {
+            continue;
+        }
+        if is_v54 && n.name == b"product" {
+            if n.props.get(b"udid-version").is_none() {
+                set_prop(&mut n.props, b"udid-version", vbytes(&2u32.to_le_bytes()));
+            }
+            if n.props.get(b"product-id").is_none() {
+                set_prop(&mut n.props, b"product-id", vbytes(&IOS27_V54_PRODUCT_ID));
+            }
+        }
+        if prod_fuses && n.name == b"chosen" {
+            for key in [
+                b"certificate-production-status".as_slice(),
+                b"effective-production-status-ap",
+                b"certificate-security-mode",
+                b"effective-security-mode-ap",
+                b"effective-security-mode-sep",
+            ] {
+                set_prop(&mut n.props, key, one.clone());
+            }
+        }
+    }
+}
+
+fn prod_fuses_enabled() -> bool {
+    std::env::var("ONEIOS_IKERNEL_PROD_FUSES").is_ok_and(|v| v == "1")
+}
 
 fn apply_platform_identity(nodes: &mut [Node], dt_root: c_int, id: &PlatformIdentity) {
     let platform = nodes
@@ -385,6 +464,7 @@ fn apply_platform_identity(nodes: &mut [Node], dt_root: c_int, id: &PlatformIden
             }
         }
     }
+    heal_platform_tree_for_store(nodes, dt_root, prod_fuses_enabled());
 }
 
 /// Injects persistent platform identity fields (`IOPlatformSerialNumber`, `IOPlatformUUID`,
@@ -2191,12 +2271,17 @@ fn build_registry() {
     size_disk();
     add_virtual_services();
     // SAFETY: build_registry runs under REGISTRY_LOCK.
-    if let Some(id) = unsafe { (*g_platform_identity.get()).as_ref() }.cloned() {
+    let platform_id = unsafe { (*g_platform_identity.get()).as_ref() }.cloned();
+    if let Some(ref id) = platform_id {
         let dt_root = reg().g_dt_root;
-        apply_platform_identity(building_nodes(), dt_root, &id);
+        apply_platform_identity(building_nodes(), dt_root, id);
+    } else {
+        let dt_root = reg().g_dt_root;
+        heal_platform_tree_for_store(building_nodes(), dt_root, prod_fuses_enabled());
     }
     if !identity::mac() {
         time_sync::publish(building_nodes());
+        fairplay::publish(building_nodes(), platform_id.as_ref(), identity::get().machine().to_bytes());
         if identity::phone() && GUEST_LOCK_STATE == GUEST_NO_PASSCODE | GUEST_UNLOCKED_SINCE_BOOT {
             acm::publish(building_nodes());
         }
@@ -7897,6 +7982,12 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 out.ret = kIOReturnUnsupported;
                 return true;
             }
+            if fairplay::handles(&g_nodes()[node as usize]) {
+                if let Err(err) = fairplay::open(type_) {
+                    out.ret = err;
+                    return true;
+                }
+            }
             if time_sync::local(&g_nodes()[node as usize]) && !time_sync::supports(&g_nodes()[node as usize], type_) {
                 out.ret = kIOReturnUnsupported;
                 return true;
@@ -8103,6 +8194,14 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                     if async_ || cn.type_ != 0 {
                         out.ret = kIOReturnUnsupported;
                     } else if let Err(err) = acm::call(&rd, out) {
+                        out.ret = err;
+                    }
+                    return true;
+                }
+                if fairplay::handles(node) {
+                    if async_ || cn.type_ != 0 {
+                        out.ret = kIOReturnUnsupported;
+                    } else if let Err(err) = fairplay::call(&rd, out) {
                         out.ret = err;
                     }
                     return true;
@@ -11353,6 +11452,39 @@ mod tests {
         assert_eq!(
             pe.props.get(b"IOPlatformUUID").map(|v| v.s.as_slice()),
             Some(b"11111111-2222-3333-4444-555555555555".as_slice())
+        );
+
+        // V54 iPhone18,2 DeviceTree healing: fills missing /product udid-version + product-id,
+        // root region-info/regulatory-model-number/model-number, and promotes /chosen fuses when gated on.
+        let mut v54_root = Node { name: b"device-tree".to_vec(), id: 10, planes: 2, parent: -1, ..Default::default() };
+        set_prop(&mut v54_root.props, b"model", vbytes(b"iPhone18,2\0"));
+        let mut v54_chosen = Node { name: b"chosen".to_vec(), id: 11, planes: 2, parent: 0, ..Default::default() };
+        set_prop(&mut v54_chosen.props, b"effective-production-status-ap", vbytes(&0u32.to_le_bytes()));
+        let v54_product = Node { name: b"product".to_vec(), id: 12, planes: 2, parent: 0, ..Default::default() };
+        let mut v54_nodes = vec![v54_root, v54_chosen, v54_product];
+        heal_platform_tree_for_store(&mut v54_nodes, 0, false);
+        assert_eq!(v54_nodes[0].props.get(b"region-info").map(|v| v.s.as_slice()), Some(b"LL/A\0".as_slice()));
+        assert_eq!(
+            v54_nodes[0].props.get(b"regulatory-model-number").map(|v| v.s.as_slice()),
+            Some(b"A3257\0".as_slice())
+        );
+        assert_eq!(v54_nodes[0].props.get(b"model-number").map(|v| v.s.as_slice()), Some(b"MYW33\0".as_slice()));
+        assert_eq!(
+            v54_nodes[2].props.get(b"udid-version").map(|v| v.s.as_slice()),
+            Some(2u32.to_le_bytes().as_slice())
+        );
+        assert_eq!(
+            v54_nodes[2].props.get(b"product-id").map(|v| v.s.as_slice()),
+            Some(IOS27_V54_PRODUCT_ID.as_slice())
+        );
+        assert_eq!(
+            v54_nodes[1].props.get(b"effective-production-status-ap").map(|v| v.s.as_slice()),
+            Some(0u32.to_le_bytes().as_slice())
+        );
+        heal_platform_tree_for_store(&mut v54_nodes, 0, true);
+        assert_eq!(
+            v54_nodes[1].props.get(b"effective-production-status-ap").map(|v| v.s.as_slice()),
+            Some(1u32.to_le_bytes().as_slice())
         );
 
         // SAFETY: serialized under REGISTRY_TEST_LOCK.

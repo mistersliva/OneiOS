@@ -39,6 +39,7 @@ static NSString *const kOneiOSFallbackRunDir = @"/private/var/run/oneios";
 static NSString *const kOneiOSTelemetryFile = @"telemetry.json";
 static NSString *const kOneiOSControlSockFile = @"control.sock";
 static NSString *const kOneiOSReturnReqFile = @"return.request";
+static NSString *const kOneiOSRestartReqFile = @"restart.request";
 static NSString *const kOneiOSImportWifiReqFile = @"import_wifi.request";
 static NSString *const kOneiOSImportWifiRespFile = @"import_wifi.response.json";
 static NSString *const kOneiOSPrivacyDisplayReqFile = @"privacy_display.request";
@@ -335,6 +336,21 @@ static BOOL oneios_send_control_socket(NSData *jsonLine, NSString **replyOut) {
         }
     }
     return YES;
+}
+
+static NSString *oneios_trigger_restart_oneios(void) {
+    NSString *reqPath = [oneios_active_run_dir() stringByAppendingPathComponent:kOneiOSRestartReqFile];
+    NSString *marker = [NSString stringWithFormat:@"app: org.oneios.ControlCenter user requested restart at %.0f\n",
+                                                  [[NSDate date] timeIntervalSince1970]];
+    NSString *fileErr = nil;
+    BOOL wroteFile = oneios_atomic_write_data(reqPath,
+                                              [marker dataUsingEncoding:NSUTF8StringEncoding],
+                                              &fileErr);
+    if (wroteFile) {
+        return [NSString stringWithFormat:@"Wrote %@. Restarting OneiOS...", reqPath];
+    }
+    return [NSString stringWithFormat:@"Host control bridge unavailable (%@).",
+                                      fileErr ?: @"no active OneiOS session"];
 }
 
 static NSString *oneios_trigger_return_to_oneui(void) {
@@ -876,7 +892,7 @@ static NSString *oneios_trigger_privacy_display(NSNumber *enable, NSNumber *leve
         case 1: return (NSInteger)_bridgeDefs.count; /* Hardware Bridges */
         case 2: return 2; /* Display */
         case 3: return 1; /* S Pen */
-        case 4: return 2; /* Session Actions */
+        case 4: return 3; /* Session Actions */
         default: return 0;
     }
 }
@@ -1180,6 +1196,11 @@ static NSString *oneios_trigger_privacy_display(NSNumber *enable, NSNumber *leve
         cell.textLabel.adjustsFontForContentSizeCategory = YES;
     }
     if (indexPath.row == 0) {
+        cell.textLabel.text = @"Restart OneiOS";
+        cell.textLabel.textColor = UIColor.systemOrangeColor;
+        cell.imageView.image = oneios_symbol(@"arrow.clockwise.circle.fill", UIImageSymbolScaleMedium);
+        cell.imageView.tintColor = UIColor.systemOrangeColor;
+    } else if (indexPath.row == 1) {
         cell.textLabel.text = @"Return to One UI";
         cell.textLabel.textColor = UIColor.systemRedColor;
         cell.imageView.image = oneios_symbol(@"arrow.uturn.backward.circle.fill", UIImageSymbolScaleMedium);
@@ -1215,8 +1236,10 @@ static NSString *oneios_trigger_privacy_display(NSNumber *enable, NSNumber *leve
     }
     if (indexPath.section != 4) return;
     if (indexPath.row == 0) {
-        [self promptReturnToOneUI];
+        [self promptRestartOneiOS];
     } else if (indexPath.row == 1) {
+        [self promptReturnToOneUI];
+    } else if (indexPath.row == 2) {
         [self promptImportWifi];
     }
 }
@@ -1410,6 +1433,27 @@ static NSString *oneios_trigger_privacy_display(NSNumber *enable, NSNumber *leve
         popover.sourceRect = sourceCell ? sourceCell.bounds : self.view.bounds;
     }
     [self presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)promptRestartOneiOS {
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:@"Restart OneiOS"
+                         message:@"Restart iOS in place without returning to Android (One UI)?"
+                  preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:@"Restart"
+                                              style:UIAlertActionStyleDestructive
+                                            handler:^(UIAlertAction *action) {
+                                                (void)action;
+                                                dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                                                    NSString *msg = oneios_trigger_restart_oneios();
+                                                    dispatch_async(dispatch_get_main_queue(), ^{
+                                                        [weakSelf updateActionFooter:msg];
+                                                    });
+                                                });
+                                            }]];
+    [self presentViewController:alert animated:YES completion:nil];
 }
 
 - (void)promptReturnToOneUI {
